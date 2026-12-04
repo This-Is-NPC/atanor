@@ -1,141 +1,61 @@
 # Agent instructions
 
-## Applicability
+## Scope and context
 
-Apply each instruction according to the request, the affected files, the
-project's interfaces, and the impact of the change. Perform a step only when
-it contributes to completing or verifying the task. Create supporting
-artifacts only when the work calls for them.
-
-Read `README.md` to understand the project, then follow the links relevant to
-the task. Project behavior, architecture, setup, and commands belong in the
-README and its linked documentation. Treat setup instructions as preparation
-for work that needs that environment, rather than a prerequisite for every
-request.
+- Apply each rule proportionally to the request, affected files, and risk; perform steps and create artifacts only when they add value.
+- Start from `README.md` and follow links relevant to the task; run environment setup only when the task needs that environment.
+- Write all code, comments, documentation, task descriptions, and commits in English.
+- Continue authorized work through implementation and verification. Resolve routine choices independently; ask only when missing information changes scope or outcome.
 
 ## Development
 
-- Keep changes focused on the request. Preserve existing user changes.
-- Prefer simple solutions and one implementation of each behavior. Remove
-  code, imports, files, and obsolete paths made redundant by the change.
-- Complete replacements within the agreed scope, including affected callers
-  and documentation. Introduce abstractions when concrete uses justify them.
-- Treat performance improvements as worthwhile even when the gain is small.
-  Measure when evidence is needed to support the decision.
-- Keep comments short: explain constraints, intent, or behavior that needs
-  clarification. Put extended explanations and guides in `docs/`.
-- Write code, comments, documentation, task descriptions, and commits in
-  English.
-- Continue authorized work through implementation and relevant verification.
-  Resolve routine choices independently; ask when missing information changes
-  the intended outcome or scope.
+- Keep changes focused on the request and preserve unrelated user changes.
+- Prefer simple solutions and one implementation per behavior; remove dead code, imports, files, and obsolete paths. Complete replacements across callers and docs; add abstractions only when concrete uses justify them.
+- Value performance gains even when small; measure when evidence is needed.
+- Keep inline comments short (constraints, intent, non-obvious behavior); put extended guides in `docs/`.
 
 ## Workflow and verification
 
-- Choose verification according to the behavior changed and the consequences
-  of a mistake. Start with the narrowest useful check. Broaden coverage when
-  integration impact or remaining uncertainty warrants it.
-- For text changes, review accuracy, structure, and affected links. Run
-  documentation tooling when the change depends on generated output or other
-  rules enforced by that tooling.
-- For behavior changes, exercise the affected paths. Add regression coverage
-  for fixes when useful, proving that the check detects the original defect.
-  Use mutation checks or benchmarks when they provide necessary evidence.
-- Review experiments and design alternatives with the smallest working
-  demonstration that makes them assessable. Apply production verification
-  when integrating the chosen behavior.
-- CI on the pull request is the merge gate (`.github/workflows/ci.yml`): the
-  required check is `ci`. `mise run check` runs the same quick gate locally
-  (warnings as errors, formatting, docs links, quick suite). The pre-push hook
-  runs only the fast checks (`mise run check:fast`); see
-  `docs/how-to-build-and-test.md`.
-- CI runs each test once, inside coverage, in parallel parts that a last job
-  merges (line coverage of `lib/` and the Rust crate, fails below 90% per
-  language). Run `mise run test:coverage` locally only when needed to
-  investigate a drop (about 30 minutes; stages, `--partition` and
-  `--report-only` in `scripts/test-coverage`).
-- Batch related edits before running checks. Repeat checks when new changes,
-  failures, or unresolved concerns justify another run.
-- Tests wait for observable state, output, or signals. Timeouts bound failure.
-- Isolate checks that could affect user settings, accounts, files, or running
-  services. Use disposable environments and synthetic fixtures where needed.
-- Clean up temporary processes, sessions, sockets, and files started by the
-  task, including after failure. Keep the intended results.
+- Match checks to risk: start with the narrowest useful check and broaden as integration impact warrants. Batch related edits before running checks; rerun only when new edits, failures, or open concerns require it.
+- **Text changes:** verify accuracy, structure, links, and any documentation tooling or generated outputs.
+- **Behavior changes:** exercise affected paths; add regression tests that fail on the original defect when useful; use mutation checks or benchmarks when evidence is needed.
+- **Experiments:** evaluate alternatives with the smallest working demo, then apply production verification on integration.
+- Wait on observable state, output, or signals with timeouts bounding failure (never fixed sleeps).
+- Isolate checks from user settings, accounts, files, or running services using disposable environments and synthetic fixtures. Clean up temporary processes, sessions, sockets, and files even after failure.
 
 ## Tooling and scripts
 
-- Where the repository uses mise, keep it as the entry point for project
-  commands and pinned tools. Install tools only when the task requires them
-  and the required versions are unavailable.
-- Reuse existing tasks. Invoke pinned tools through mise when needed.
-- Keep executable task implementations in `scripts/`, with a shebang and one
-  responsibility per script. Make scripts safe to rerun with the same inputs.
-- Declare tasks in `mise.toml`, with descriptions and relevant dependencies,
-  environment, arguments, inputs, and outputs. Compose existing tasks or
-  scripts for aggregate commands.
-- Keep one implementation shared by mise, hooks, and other callers.
+- Keep `mise` as the entry point for project commands and pinned tools; install tools only when required and missing; reuse existing tasks.
+- Put task implementations in `scripts/` (shebang, single responsibility, idempotent). Declare tasks in `mise.toml` (description, deps, env, args, inputs, outputs), composing existing tasks/scripts. Share one implementation across mise, hooks, and other callers.
 
 ## Documentation
 
-Write for someone using the project, one question at a time. Use short,
-concrete sentences, verified facts, and real command output. Identify
-placeholders and distinguish observed behavior, measurements, and inference.
+- **Document the present state only.** Git holds history. Never write decision logs, changelogs, migration narratives ("previously X, now Y"), removed features/components, or past version notes into docs. When behavior changes, rewrite the section to state how the system works now and delete obsolete text, gaps, and images.
+- Write for someone using the project, one question at a time: short concrete sentences, verified facts, and real command output. Mark placeholders and distinguish observed behavior, measurements, and inference.
+- Update documentation alongside the behavior it describes, follow existing page names, and keep links, anchors, and images valid.
 
-Use the following conventions when the corresponding content is needed.
-Follow existing equivalent pages and names when updating a repository.
+### Structure
 
-- `README.md` is the front door: purpose, installation of the released
-  program, first steps, key concepts, interface, requirements, limitations,
-  license, and links to detailed documentation and contributor instructions.
-- `docs/README.md` maps the documentation in reading order, with one line
-  explaining the question each page answers and a short recommended path.
-- `docs/how-to-*.md` answers one practical question per page. Open with
-  **The question:** and say whether the guide stands alone. Include
-  prerequisites, numbered steps with commands or actions and expected
-  results, troubleshooting, and links to next steps. Link to existing guides
-  for tasks they already explain.
-- `docs/design.md` serves contributors: model, architecture, state,
-  protocols, packaging, constraints, and measurements. Keep numbered section
-  identifiers stable when used as references. Development and build
-  instructions belong in contributor documentation.
-- `docs/screens.md` explains graphical screens in order of use, including
-  controls, navigation, and relevant illustrations.
-- A CLI reference documents commands, options, examples, and output.
-  Generate reference material from command definitions when supported, and
-  verify freshness when those definitions change.
-- `docs/what-does-not-work.md` tracks known defects while they remain open.
-  Each entry explains what happens, the available workaround, and the
-  evidence. Link it from the README and remove resolved entries. Document
-  platform and provider limitations in the README and relevant guides.
+| Path | Role and scope (present state only) |
+| --- | --- |
+| `README.md` | Front door: purpose, released install, first steps, concepts, interface, requirements, license, links to `docs/`, `docs/known-limitations.md`, and `docs/contributing.md`. |
+| `docs/README.md` | Reading-order map: one-line question per page and a short recommended path. |
+| `docs/concepts.md` | Core domain glossary: cell, lease, epoch, segment, and related terms. |
+| `docs/how-to-*.md` | One practical question per page; start with `**The question:**` and state if standalone; prereqs, numbered steps with expected results, troubleshooting, and links to existing/next guides. |
+| `docs/contributing.md` | Running from source, dev/build workflow, `mise` checks, CI jobs, benchmarks, and doc sync rules. |
+| `docs/design.md` | Current system overview for contributors: model, components, protocols, constraints, and current measurements (stable numbered section IDs). State how it works now—never a history of past decisions. |
+| `docs/known-limitations.md` | Current known limitations and open defects, with workarounds and evidence. Delete entries once resolved. |
+| `docs/segment-format.md` | Replicated LTX segment format, page-hash sidecar, AEAD encryption envelope, N / N-1 format versioning, and Litestream compatibility. |
+| `docs/storage-compatibility.md` | Object store requirements and observed conditional-write compatibility test results. |
+| `docs/telemetry.md` | Catalog of `:telemetry` events, measurements, metadata, and native stats. |
+| `docs/cost-of-a-cell.md` | Measured per-cell CPU, memory, store requests, bucket usage, presets, and node resource budgets. |
 
-Update documentation alongside the behavior it describes. Keep affected
-links, images, and anchors valid. Create pages when there is useful content
-for their readers.
-
-### Images
-
-Use images when they help explain graphical interfaces and visual behavior
-relevant to the task. Generate captures with synthetic data, inspect the
-results, and update images affected by the change. Store documentation images
-under `docs/img/`. Record their source and generation method so they can be
-reproduced where practical.
+**Verification:** verify relative links and anchors with `mise run check:links` (`scripts/link-check`) and `README.md` release-please markers with `mise run check:readme` (`scripts/readme-check`). Keep `<!-- x-release-please-version -->` and `# x-release-please-version` lines in `README.md` intact.
 
 ## Delivery, commits, and pull requests
 
-- Report what changed, the relevant verification results, and any material
-  limitations. State clearly when a check could not be completed.
-- When creating commits, inspect the working tree and staged diff, and group
-  changes by intent. Stage specific paths or hunks non-interactively while
-  preserving unrelated work.
-- Use Conventional Commits: `type(scope): subject`, with an English imperative
-  subject of at most 50 characters, lowercase after the colon, and no trailing
-  period. Mark breaking changes with `!` and a `BREAKING CHANGE:` footer.
-- Show the proposed commit message before committing. Explain non-obvious
-  reasons in the body.
-- Keep authorship with the human. Commit messages and pull request titles and
-  descriptions must contain no AI or agent attribution of any kind: trailers,
-  signatures, badges, credits, or generated-by links. This includes
-  `Co-Authored-By` entries naming agents or models, `Generated with` notices,
-  and equivalent wording. This rule applies whenever creating or editing a
-  commit or pull request.
-- Leave publication to the user: never run `git push`.
+- Report what changed, verification results, material limitations, and any check not completed at the end of the work; do not report or pause commit by commit.
+- Inspect the working tree and staged diff, group commits by intent, and stage specific paths/hunks non-interactively while preserving unrelated work.
+- Use Conventional Commits: `type(scope): subject` (English imperative, ≤50 chars, lowercase after `:`, no trailing period; `!` + `BREAKING CHANGE:` footer). Explain non-obvious reasons in the body.
+- Keep authorship strictly human: zero AI/agent attribution anywhere in commits or PR titles/descriptions (no trailers, signatures, badges, credits, generated-by links, `Co-Authored-By` naming agents/models, or `Generated with`).
+- Agents may run `git push` whenever authorized by the human (either for a specific push or as standing authorization for the current work), without pausing to report each commit or push. Never infer permission for another remote, force-push, tags, or deployment—each requires explicit authorization.

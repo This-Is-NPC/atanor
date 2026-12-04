@@ -61,6 +61,8 @@ Remove it with the [uninstall steps](docs/how-to-operate-atanor.md#uninstall).
 
 **[Derived image](docs/how-to-build-a-derived-image.md)** — your own Elixir code, Phoenix and LiveView included, beside a node.
 
+**[Known limitations](docs/known-limitations.md)** — limits of the design and open defects, with their workarounds.
+
 ## Interface
 
 | What | Where |
