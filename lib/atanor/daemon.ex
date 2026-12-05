@@ -158,6 +158,8 @@ defmodule Atanor.Daemon do
      "The most cells the node moves in a second, 1 to 20 (`rebalance: [max_moves_per_s:]`). Default 5."},
     {"ATANOR_REBALANCE_START_DELAY_MS", :integer,
      "How long the membership must stay unchanged before the moves start (`rebalance: [start_delay_ms:]`). Default 30000."},
+    {"ATANOR_ROUTING_OWNER_CHECK_FAIL_CLOSED", :boolean,
+     "Whether an unreadable lease during the owner check refuses requests with 503 `store_unavailable` instead of serving while the local lease is still valid (`routing: [owner_check_fail_closed:]`). Default false."},
     {"ATANOR_GROUP", :group,
      "The discovery group: a node dials only the nodes of its own group. Default none. A node that replaces another in a swap takes one."},
     {"ATANOR_REGISTRY_TTL_MS", :integer,
@@ -705,6 +707,7 @@ defmodule Atanor.Daemon do
       max_moves_per_s: v["ATANOR_REBALANCE_MAX_MOVES_PER_S"],
       start_delay_ms: v["ATANOR_REBALANCE_START_DELAY_MS"]
     )
+    |> put_group(:routing, owner_check_fail_closed: v["ATANOR_ROUTING_OWNER_CHECK_FAIL_CLOSED"])
     |> put_group(:websocket,
       compress: v["ATANOR_WEBSOCKET_COMPRESS"],
       allowed_origins: v["ATANOR_WEBSOCKET_ALLOWED_ORIGINS"]

@@ -239,9 +239,11 @@ defmodule Atanor.Dispatch do
   end
 
   defp owned_local(%{env: env, cell: cell, id: id, call: call} = req, attempts, until) do
-    if current?(env.instance, id),
-      do: env |> local(cell, call, false) |> draining(req, attempts, until),
-      else: retry(req, attempts, until, :fenced)
+    case ownership(env.instance, id) do
+      :owned -> env |> local(cell, call, false) |> draining(req, attempts, until)
+      {:unknown, reason} -> Unavailable.error(env.instance, reason)
+      _ -> retry(req, attempts, until, :fenced)
+    end
   end
 
   defp recover_owned(%{env: env, cell: cell, id: id, call: call} = req, owner, attempts, until) do
@@ -259,14 +261,41 @@ defmodule Atanor.Dispatch do
   # `Alambique.owner/3` with the hint drops a hint to a node that is gone, which a
   # touch would otherwise try to reach (a connection attempt to a lost host can
   # take seconds). A retry then asks the owner itself, which corrects a stale hint.
+  # When the store cannot be read, peer registries still locate an already-awake cell.
   defp owner(env, cell, id, first?) do
-    case Alambique.owner(Registry.config(env.instance).alambique, id, hint: true) do
+    alambique = Registry.config(env.instance).alambique
+
+    case Alambique.owner(alambique, id, hint: true) do
       {:ok, _} = hinted when first? -> hinted
-      {:ok, _} -> Cell.owner(env.instance, cell)
-      :none -> Cell.owner(env.instance, cell)
-      error -> error
+      {:ok, _} -> owner_or_peer(env, cell, alambique, id)
+      :none -> owner_or_peer(env, cell, alambique, id)
+      {:error, reason} = error -> peer_owner_on_outage(alambique, id, reason, error)
     end
   end
+
+  defp owner_or_peer(env, cell, alambique, id) do
+    case Cell.owner(env.instance, cell) do
+      {:error, reason} = error -> peer_owner_on_outage(alambique, id, reason, error)
+      other -> other
+    end
+  end
+
+  defp peer_owner_on_outage(alambique, id, reason, error) do
+    if store_unreadable?(reason), do: peer_owner(alambique, id, error), else: error
+  end
+
+  defp peer_owner(alambique, id, error) do
+    case Alambique.owner(alambique, id, peers: true) do
+      {:ok, _} = owned -> owned
+      _ -> error
+    end
+  end
+
+  defp store_unreadable?(:store_unavailable), do: true
+  defp store_unreadable?({:lease_unreadable, _}), do: true
+  defp store_unreadable?({:store, _}), do: true
+  defp store_unreadable?({:unavailable, reason}), do: store_unreadable?(reason)
+  defp store_unreadable?(_), do: false
 
   defp forward(%{env: env, cell: cell, call: call} = req, node, attempts, until) do
     ref = make_ref()
@@ -323,6 +352,9 @@ defmodule Atanor.Dispatch do
   end
 
   defp handle_forward({:executed, result}, req, _node, attempts, until), do: draining(result, req, attempts, until)
+
+  defp handle_forward({:rejected, {:unavailable, reason}}, req, _node, _attempts, _until),
+    do: Unavailable.error(req.env.instance, reason)
 
   defp handle_forward({:rejected, _reason}, _req, _node, _attempts, _until),
     do: {:error, {:unavailable, :deployment_unavailable}}
@@ -436,11 +468,19 @@ defmodule Atanor.Dispatch do
   # the node then answers like one that does not own the cell, so the caller routes again.
   defp admit(instance, worker, id, cell) do
     with :ok <- owns(instance, cell),
-         :ok <- if(current?(instance, elem(Cell.id(cell), 1)), do: :ok, else: {:moved, nil}) do
+         :ok <- admit_owner(instance, elem(Cell.id(cell), 1)) do
       pinned(instance, worker, id)
     end
   rescue
     ArgumentError -> {:moved, nil}
+  end
+
+  defp admit_owner(instance, id) do
+    case ownership(instance, id) do
+      :owned -> :ok
+      {:unknown, reason} -> {:rejected, {:unavailable, reason}}
+      _ -> {:moved, nil}
+    end
   end
 
   # A node that stops hibernates its cells under the handlers that still run: a failure then
@@ -486,12 +526,54 @@ defmodule Atanor.Dispatch do
 
     case Cell.within_deadline(config.alambique, id, :read, [verify_lease: true], query) do
       {:ok, _} -> confirm_owner(instance, config.alambique, routing.owner_check_cells, id)
-      {:error, {:lease_unreadable, _}} -> :owned
-      # The router of this node refuses to wake the cell: it hands its cells off.
+      {:error, reason} -> verify_ownership_error(instance, config, routing, id, reason)
+    end
+  end
+
+  defp verify_ownership_error(_instance, _config, routing, _id, {:lease_unreadable, reason}),
+    do: unreadable_owner(routing, reason)
+
+  defp verify_ownership_error(_instance, config, routing, id, :store_unavailable),
+    do: unavailable_store_owner(config, routing, id)
+
+  # The router of this node refuses to wake the cell: it hands its cells off.
+  defp verify_ownership_error(_instance, _config, _routing, _id, :draining), do: {:lost, :draining}
+
+  defp verify_ownership_error(_instance, _config, _routing, _id, reason)
+       when reason in [:fenced, :lease_lost, :lease_expired],
+       do: :lost
+
+  # The lease names another node that this one cannot reach.
+  defp verify_ownership_error(instance, _config, _routing, _id, {:unavailable, owner, _expires}),
+    do: unreachable_owner(instance, owner)
+
+  defp verify_ownership_error(_instance, _config, _routing, _id, reason),
+    do: {:unknown, unknown_owner(reason)}
+
+  defp unreadable_owner(%{owner_check_fail_closed: true}, reason),
+    do: {:unknown, unknown_owner({:lease_unreadable, reason})}
+
+  defp unreadable_owner(_routing, _reason), do: :owned
+
+  # When the store breaker is open, an already-awake cell keeps serving plain reads while its local
+  # lease is valid (`expires_at_ms - skew_margin_ms`), unless fail-closed is enabled. Cold cells stay 503.
+  defp unavailable_store_owner(_config, %{owner_check_fail_closed: true}, _id),
+    do: {:unknown, :store_unavailable}
+
+  defp unavailable_store_owner(config, _routing, id) do
+    case Alambique.load(config.alambique, id) do
+      {:ok, %{waking: false}} -> verify_local_lease(config.alambique, id)
+      _ -> {:unknown, :store_unavailable}
+    end
+  end
+
+  defp verify_local_lease(alambique, id) do
+    query = &Alambique.query(alambique, id, "SELECT 1", [], &1)
+
+    case Cell.within_deadline(alambique, id, :read, [], query) do
+      {:ok, _} -> :owned
       {:error, :draining} -> {:lost, :draining}
       {:error, reason} when reason in [:fenced, :lease_lost, :lease_expired] -> :lost
-      # The lease names another node that this one cannot reach.
-      {:error, {:unavailable, owner, _expires}} -> unreachable_owner(instance, owner)
       {:error, reason} -> {:unknown, unknown_owner(reason)}
     end
   end

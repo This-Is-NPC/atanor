@@ -225,6 +225,7 @@ defmodule Atanor.Config.Defaults do
     owner_check: true,
     owner_check_ms: 1_000,
     owner_check_cells: 10_000,
+    owner_check_fail_closed: false,
     fence: true,
     fence_check_ms: 1_000,
     fence_defer_after_takeover: true,

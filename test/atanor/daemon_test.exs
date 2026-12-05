@@ -82,6 +82,7 @@ defmodule Atanor.DaemonTest do
           "ATANOR_REBALANCE" => "false",
           "ATANOR_REBALANCE_MAX_MOVES_PER_S" => "8",
           "ATANOR_REBALANCE_START_DELAY_MS" => "45000",
+          "ATANOR_ROUTING_OWNER_CHECK_FAIL_CLOSED" => "true",
           "ATANOR_HTTP_QUEUE_WAIT_MS" => "2500",
           "ATANOR_HTTP_MAX_CONNECTIONS" => "70000",
           "ATANOR_COMPACTION_HOLD_BYTES" => "64m",
@@ -137,6 +138,11 @@ defmodule Atanor.DaemonTest do
       assert config.detector.acceptable_pause_ms == 3_000
       assert config.rebalance == %{enabled: false, max_moves_per_s: 8, start_delay_ms: 45_000}
       assert errors(env(%{"ATANOR_REBALANCE" => "yes"})) =~ "ATANOR_REBALANCE"
+      assert config.routing.owner_check_fail_closed
+
+      assert errors(env(%{"ATANOR_ROUTING_OWNER_CHECK_FAIL_CLOSED" => "yes"})) =~
+               "ATANOR_ROUTING_OWNER_CHECK_FAIL_CLOSED"
+
       assert config.http.queue_wait_ms == 2_500
       assert config.http.max_connections == 70_000
       assert errors(env(%{"ATANOR_HTTP_MAX_CONNECTIONS" => "many"})) =~ "ATANOR_HTTP_MAX_CONNECTIONS"

@@ -177,15 +177,3 @@ bursts can use up the CPU quota of each period: the node is throttled and its la
 
 **Evidence.** `daemon/rel/env.sh.eex` (`atanor_dio_flag`) and `test/scripts/node_env_test.exs`: a cgroup v1 line
 gives no flag.
-
-### A read of an awake cell can answer 503 during a store outage
-
-**What happens.** While the store is down, a read of an awake cell can answer 503. The design expects awake cells to
-keep answering. The likely cause is the lease check, which reads the store. This is an inference, not a confirmed
-cause: the body of the answer is not recorded.
-
-**Workaround.** Fix the store first. The breaker closes after one good probe, and then the reads answer again. Retry
-the 503s that carry `Retry-After`.
-
-**Evidence.** The store breaker check in [how-to-operate-atanor.md](how-to-operate-atanor.md#the-store-breaker-is-open),
-and `verify_lease` in `lib/atanor/alarms.ex` and `lib/atanor/dispatch.ex`, which read the store.
