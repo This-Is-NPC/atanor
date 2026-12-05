@@ -9,6 +9,9 @@ defmodule Atanor.Wasm.Native do
 
     * `{:atanor_wasm, tag, :done, result, stderr, timing}`
     * `{:atanor_wasm, tag, :host, id, op, args}`, answered with `host_reply/2`
+    * `{:atanor_wasm, tag, :stream_head, status, headers, ctrl}` and
+      `{:atanor_wasm, tag, :stream_chunk, binary}` for streaming HTTP responses,
+      controlled with `stream_attach/2`, `stream_demand/2` and `stream_cancel/1`
   """
 
   # A built NIF is kept in `ATANOR_NIF_CACHE` (set by mise.toml outside CI) under a hash of the crate's
@@ -90,9 +93,10 @@ defmodule Atanor.Wasm.Native do
   holds `:queue` calls) or `:nested_calls` (a call between workers found `:max_nested_calls` in flight). A queued
   call waits for a thread and for its worker to have fewer than `:worker_calls` busy calls. The call is
   `{:http, method, scheme, authority, path_query, headers, body}`,
-  `{:alarm, namespace, key, payload}`, `{:ws_open, socket, method, path, query,
-  headers}`, `{:ws_message, socket, :text | :binary | :cell, data}`,
-  `{:ws_local, socket, :text | :binary, data}` or `{:ws_close, socket}`.
+  `{:alarm, namespace, key, payload}`, `{:job, ...}`, `{:ws_open, ...}`,
+  `{:ws_message, ...}`, `{:ws_local, ...}`, `{:ws_close, socket}`,
+  `{:route_key, ...}`, `{:tcp_connect, id, listener, ip, port}`,
+  `{:tcp_chunk, id, data, state}` or `{:tcp_close, id, state, reason}`.
   """
   @spec invoke(reference, tuple, map, pid, non_neg_integer) :: {:ok, reference} | {:error, :queue_full | :nested_calls}
   def invoke(_prepared, _request, _limits, _pid, _tag), do: :erlang.nif_error(:nif_not_loaded)
@@ -131,6 +135,18 @@ defmodule Atanor.Wasm.Native do
   @doc false
   @spec host_reply_large(integer, term) :: :ok
   def host_reply_large(_id, _reply), do: :erlang.nif_error(:nif_not_loaded)
+
+  @doc "Attaches the spawned `Atanor.Wasm.Stream` producer pid to a streaming HTTP call."
+  @spec stream_attach(reference, pid) :: :ok
+  def stream_attach(_ctrl, _pid), do: :erlang.nif_error(:nif_not_loaded)
+
+  @doc "Grants `credits` chunk sends to a streaming HTTP guest."
+  @spec stream_demand(reference, pos_integer) :: :ok
+  def stream_demand(_ctrl, _credits), do: :erlang.nif_error(:nif_not_loaded)
+
+  @doc "Cancels a streaming HTTP guest so its store and body are dropped."
+  @spec stream_cancel(reference) :: :ok
+  def stream_cancel(_ctrl), do: :erlang.nif_error(:nif_not_loaded)
 
   @doc "Counters and gauges of the native library."
   @spec stats() :: %{atom => integer}

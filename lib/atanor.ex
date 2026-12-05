@@ -314,12 +314,17 @@ defmodule Atanor do
       `unavailable`, reason `owner_unreachable` (design §7.3, §8.4); and
       `:max_attachments` (16 cells one socket can be attached to, over it
       `{:error, :too_many_attachments}`).
-    * `:wasm` - limits of the host calls of WASM workers (design §4.3):
+    * `:wasm` - limits and opt-in capabilities of WASM workers (design §4.3, §14.8):
       `:max_batch_bytes` (67 108 864, the largest total size of the results
       of one `batch`, text and blobs by length and 8 bytes for other values;
-      over it the batch is rolled back and the guest gets `failed("batch_too_large: ...")`)
-      and `:max_cell_message_bytes` (1 048 576, the largest message
-      `send-to-cell` accepts; native workers are not limited).
+      over it the batch is rolled back and the guest gets `failed("batch_too_large: ...")`),
+      `:max_cell_message_bytes` (1 048 576, the largest message
+      `send-to-cell` accepts), `:route_key_timeout_ms` (100),
+      `:route_key_cpu_ms` (10), `:route_key_fuel` (10 000 000),
+      `:tcp` (`false` by default; `true` opts into stateless WASM TCP listeners
+      via `atanor:worker/tcp-handler@0.2.0`), and `:max_tcp_state_bytes`
+      (65 536, maximum opaque state bytes a WASM TCP callback may carry across
+      chunks; native workers are not limited).
     * `:channels` - limits of the ephemeral channels (design §7.6):
       `:max_message_bytes` (16 384, the largest message `publish` accepts),
       `:max_subscriptions` (16 channels one socket can be in) and

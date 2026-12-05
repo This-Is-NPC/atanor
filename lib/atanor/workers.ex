@@ -86,11 +86,18 @@ defmodule Atanor.Workers do
     result
   end
 
-  # TCP is native-only for now (design §3.2).
+  # WASM TCP is opt-in per node (`wasm: [tcp: true]`) and supports ThousandIsland listeners only (design §3.2, §14.8).
   defp build(instance, %Package{manifest: %{kind: :wasm} = manifest} = package) do
-    if Enum.any?(manifest.routes, &match?({:tcp, _, _}, &1)),
-      do: {:error, {:unsupported_for_wasm, :tcp}},
-      else: Wasm.build(instance, package)
+    cond do
+      Atanor.Manifest.ranch_routes?(manifest) ->
+        {:error, {:unsupported_for_wasm, :ranch}}
+
+      Atanor.Manifest.tcp_routes?(manifest) and not Registry.config(instance).wasm.tcp ->
+        {:error, :wasm_tcp_disabled}
+
+      true ->
+        Wasm.build(instance, package)
+    end
   end
 
   defp build(_instance, %Package{manifest: %{kind: :native} = manifest, id: id, md5: expected}) do

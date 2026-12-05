@@ -17,7 +17,8 @@ defmodule Atanor.WasmCompileTest do
     sockets: false,
     jobs: false,
     feed: false,
-    route_key: false
+    route_key: false,
+    tcp: false
   }
 
   setup do

@@ -18,7 +18,8 @@ use rustler::{Atom, Binary, Encoder, Env, LocalPid, NifResult, ResourceArc, Term
 
 use component::{Compiled, Grants, PrepareError, Prepared};
 use engine::Refusal;
-use guest::{Call, Job, Limits, Ticket};
+use guest::{Call, Job, Limits, StreamControl, Ticket};
+use host::TargetPid;
 use wire::Wire;
 
 #[global_allocator]
@@ -111,7 +112,7 @@ fn invoke<'a>(
         pre: prepared,
         call,
         limits,
-        pid,
+        target: TargetPid::new(pid),
         tag,
         queued_at: Instant::now(),
         ticket: ticket.clone(),
@@ -146,6 +147,28 @@ fn host_reply_large(id: u64, reply: Wire) -> Atom {
 
 fn answer(id: u64, reply: Wire) -> Atom {
     host::reply(id, reply);
+    atoms::ok()
+}
+
+/// Attaches the spawned `Atanor.Wasm.Stream` producer pid to a streaming HTTP call.
+#[rustler::nif]
+fn stream_attach(ctrl: ResourceArc<StreamControl>, pid: LocalPid) -> Atom {
+    ctrl.attach(pid);
+    atoms::ok()
+}
+
+/// Grants `credits` additional chunk sends to a streaming HTTP guest.
+#[rustler::nif]
+fn stream_demand(ctrl: ResourceArc<StreamControl>, credits: u64) -> Atom {
+    let n = usize::try_from(credits).unwrap_or(usize::MAX);
+    ctrl.grant(n);
+    atoms::ok()
+}
+
+/// Cancels a streaming HTTP guest so its store and body are dropped promptly.
+#[rustler::nif]
+fn stream_cancel(ctrl: ResourceArc<StreamControl>) -> Atom {
+    ctrl.cancel();
     atoms::ok()
 }
 

@@ -141,7 +141,10 @@ pub async fn run_socket(
         | Call::Alarm { .. }
         | Call::Job { .. }
         | Call::Local { .. }
-        | Call::RouteKey(_) => {
+        | Call::RouteKey(_)
+        | Call::TcpConnect(_)
+        | Call::TcpChunk { .. }
+        | Call::TcpClose { .. } => {
             return Err(error("guest", Wire::text("not a socket call")));
         }
     };

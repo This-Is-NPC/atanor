@@ -23,3 +23,14 @@ world routed-v2 {
   import atanor:cell/sql@0.2.0;
   export atanor:worker/route-key@0.2.0;
 }
+
+world stream-http {
+  include wasi:http/proxy@0.2.12;
+  import atanor:cell/sql@0.2.0;
+}
+
+world tcp-v2 {
+  include wasi:http/proxy@0.2.12;
+  import atanor:cell/sql@0.2.0;
+  export atanor:worker/tcp-handler@0.2.0;
+}

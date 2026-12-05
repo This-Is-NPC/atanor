@@ -14,3 +14,7 @@ world job-v2-guest {
 world route-key-guest {
   export atanor:worker/route-key@0.2.0;
 }
+
+world tcp-guest {
+  export atanor:worker/tcp-handler@0.2.0;
+}

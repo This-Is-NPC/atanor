@@ -21,6 +21,7 @@ use wasmtime::{Config, Engine, InstanceAllocationStrategy, OptLevel, PoolingAllo
 
 use crate::admission::{Gate, Parker, Parking, Running, Slot, WorkerLoad};
 use crate::guest::{self, CpuMeter, Job};
+use crate::host::TargetPid;
 use crate::stats;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -327,7 +328,7 @@ trait PoolTask: Send + 'static {
 }
 
 impl PoolTask for Job {
-    type PanicCtx = (rustler::LocalPid, u64);
+    type PanicCtx = (TargetPid, u64);
     type Fut = std::pin::Pin<Box<dyn Future<Output = ()>>>;
 
     fn worker_calls(&self) -> &Arc<Gate> {
@@ -347,10 +348,11 @@ impl PoolTask for Job {
     }
 
     fn panic_ctx(&self) -> Self::PanicCtx {
-        (self.pid, self.tag)
+        (self.target.clone(), self.tag)
     }
 
-    fn report_panic((pid, tag): Self::PanicCtx) {
+    fn report_panic((target, tag): Self::PanicCtx) {
+        let pid = target.get();
         guest::report_panic(&pid, tag);
     }
 

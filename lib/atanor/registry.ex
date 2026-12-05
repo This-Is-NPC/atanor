@@ -507,6 +507,14 @@ defmodule Atanor.Registry do
     if allowed?, do: nil, else: {:error, {:host_not_allowed, host, manifest.name}}
   end
 
+  defp check_route_approved({:tcp, _listener, :ranch}, _config, %Manifest{kind: :wasm}) do
+    {:error, {:unsupported_for_wasm, :ranch}}
+  end
+
+  defp check_route_approved({:tcp, _listener, :thousand_island}, %{wasm: %{tcp: false}}, %Manifest{kind: :wasm}) do
+    {:error, :wasm_tcp_disabled}
+  end
+
   defp check_route_approved({:tcp, listener, protocol}, config, manifest) do
     case Map.get(config.listeners, listener) do
       nil ->

@@ -31,6 +31,8 @@ cell_v2 = []
 job_v2 = []
 feed_v2 = []
 routed_v2 = []
+stream_http = []
+tcp_v2 = []
 
 [dependencies]
 wit-bindgen = "0.51"

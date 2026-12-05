@@ -10,7 +10,7 @@ defmodule Atanor.Config.Wasm do
 
   @doc false
   @spec wasm!(term) :: map
-  def wasm!(opts), do: Validate.limits!(opts, Defaults.wasm(), :wasm)
+  def wasm!(opts), do: Validate.settings!(opts, Defaults.wasm(), :wasm)
 
   @doc false
   @spec package!(term) :: map

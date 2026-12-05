@@ -100,8 +100,9 @@ defmodule Atanor.Wasm do
 
   require Logger
 
-  alias Atanor.{Deployment, Env, Manifest, Package, Request, Response}
-  alias Atanor.Wasm.{Cache, Host, Native}
+  alias Atanor.{Deployment, Env, Manifest, Package, Registry, Request, Response}
+  alias Atanor.HTTP.Stream, as: HTTPStream
+  alias Atanor.Wasm.{Cache, Host, Native, Stream}
 
   @defaults [
     queue_wait_ms: 1_000,
@@ -320,7 +321,8 @@ defmodule Atanor.Wasm do
       sockets: manifest.sockets,
       jobs: manifest.jobs,
       feed: manifest.feed,
-      route_key: match?({:wasm, _}, manifest.route_key)
+      route_key: match?({:wasm, _}, manifest.route_key),
+      tcp: Manifest.tcp_routes?(manifest)
     }
 
     started = System.monotonic_time()
@@ -356,6 +358,7 @@ defmodule Atanor.Wasm do
   @spec invoke(Deployment.t(), Request.t(), Env.t()) :: {:ok, Response.t()} | {:error, error | term}
   def invoke(%Deployment{} = deployment, %Request{} = request, %Env{} = env) do
     case run(deployment, env, http_call(request)) do
+      {:ok, %Response{} = response} -> {:ok, response}
       {:ok, {status, headers, body}} -> {:ok, %Response{status: status, headers: headers, body: body}}
       {:error, _} = error -> error
     end
@@ -454,6 +457,77 @@ defmodule Atanor.Wasm do
     with {:ok, nil} <- run(deployment, env, {:ws_close, socket}), do: {:ok, :ok}
   end
 
+  def execute(%Env{deployment: deployment} = env, {:tcp_init, %{listener: listener, peer: {ip, port}}}) do
+    connection_id = Base.url_encode64(:crypto.strong_rand_bytes(12), padding: false)
+    peer_ip = ip |> :inet.ntoa() |> List.to_string()
+
+    case run(deployment, env, {:tcp_connect, connection_id, listener, peer_ip, port}) do
+      {:ok, action} -> tcp_init_reply(env, connection_id, action)
+      {:error, _} = error -> error
+    end
+  end
+
+  def execute(%Env{deployment: deployment} = env, {:tcp_data, data, {connection_id, state_bytes}})
+      when is_binary(data) and is_binary(state_bytes) do
+    case run(deployment, env, {:tcp_chunk, connection_id, data, state_bytes}) do
+      {:ok, action} -> tcp_data_reply(env, connection_id, action)
+      {:error, _} = error -> error
+    end
+  end
+
+  def execute(%Env{deployment: deployment} = env, {:tcp_close, {connection_id, state_bytes}, reason})
+      when is_binary(state_bytes) do
+    with {:ok, nil} <- run(deployment, env, {:tcp_close, connection_id, state_bytes, tcp_close_reason(reason)}),
+         do: {:ok, :ok}
+  end
+
+  defp tcp_init_reply(env, connection_id, {:keep_open, <<>>, state}) do
+    with :ok <- check_tcp_state_size(env, state), do: {:ok, {:ok, {connection_id, state}}}
+  end
+
+  defp tcp_init_reply(env, connection_id, {:keep_open, send_bytes, state}) do
+    with :ok <- check_tcp_state_size(env, state), do: {:ok, {:reply, send_bytes, {connection_id, state}}}
+  end
+
+  defp tcp_init_reply(env, connection_id, {:starttls, send_bytes, state}) do
+    with :ok <- check_tcp_state_size(env, state), do: {:ok, {:starttls, send_bytes, {connection_id, state}}}
+  end
+
+  defp tcp_init_reply(_env, _connection_id, {:close, send_bytes}), do: {:ok, {:close, send_bytes}}
+
+  defp tcp_data_reply(env, connection_id, {:keep_open, <<>>, state}) do
+    with :ok <- check_tcp_state_size(env, state), do: {:ok, {:continue, {connection_id, state}}}
+  end
+
+  defp tcp_data_reply(env, connection_id, {:keep_open, send_bytes, state}) do
+    with :ok <- check_tcp_state_size(env, state), do: {:ok, {:reply, send_bytes, {connection_id, state}}}
+  end
+
+  defp tcp_data_reply(env, connection_id, {:starttls, send_bytes, state}) do
+    with :ok <- check_tcp_state_size(env, state), do: {:ok, {:starttls, send_bytes, {connection_id, state}}}
+  end
+
+  defp tcp_data_reply(_env, _connection_id, {:close, send_bytes}), do: {:ok, {:close, send_bytes}}
+
+  defp check_tcp_state_size(env, state) when is_binary(state) do
+    limit = Registry.config(env.instance).wasm.max_tcp_state_bytes
+
+    if byte_size(state) <= limit do
+      :ok
+    else
+      Atanor.Workers.log(
+        env.deployment,
+        "returned a TCP state larger than max_tcp_state_bytes",
+        "#{byte_size(state)} > #{limit}"
+      )
+
+      {:error, :tcp_state_too_large}
+    end
+  end
+
+  defp tcp_close_reason(reason) when reason in [:peer, :timeout, :shutdown, :error, :worker], do: reason
+  defp tcp_close_reason(_other), do: :error
+
   defp incoming({:cell_message, data}), do: {:cell, data}
   defp incoming({kind, data}), do: {kind, data}
 
@@ -474,29 +548,44 @@ defmodule Atanor.Wasm do
   end
 
   # Runs one call and waits for its result, answering host calls meanwhile.
-  defp run(%Deployment{wasm: prepared} = deployment, %Env{} = env, call, custom_limits \\ nil) do
+  defp run(%Deployment{} = deployment, %Env{} = env, call, custom_limits \\ nil) do
     settings = settings()
-    limits = Map.put(custom_limits || limits(deployment.manifest, settings), :nested, env.depth > 0)
-    limits = bound_queue_wait(limits, env)
-    tag = :erlang.unique_integer([:positive])
+    limits = call_limits(deployment, env, settings, custom_limits)
     started = System.monotonic_time()
+    {result, cause} = submit_and_await(deployment, env, call, limits, settings, started)
 
-    {result, cause} =
-      case Native.invoke(prepared, call, limits, self(), tag) do
-        {:ok, ticket} ->
-          wait_ms = limits.timeout_ms + limits.queue_wait_ms + settings.grace_ms
-          {await(tag, env, wait_ms, started, {ticket, limits.queue_wait_ms}), :queue_timeout}
+    case result do
+      {:stream_response, response} ->
+        {:ok, response}
 
-        # The gate that refused: the queue is full, or a call between workers found `max_nested_calls`.
-        {:error, gate} when gate in [:queue_full, :nested_calls] ->
-          {{{:error, :overloaded}, "", nil}, if(gate == :queue_full, do: :worker_queue, else: gate)}
-      end
+      _ ->
+        # No cell is behind a refusal; `cause` says whether the call was refused as it came or after it waited
+        # past `queue_wait_ms` or what the request deadline left.
+        if match?({{:error, :overloaded}, _, _}, result), do: Atanor.Cell.mark_overload(cause)
 
-    # No cell is behind a refusal; `cause` says whether the call was refused as it came or after it waited
-    # past `queue_wait_ms` or what the request deadline left.
-    if match?({{:error, :overloaded}, _, _}, result), do: Atanor.Cell.mark_overload(cause)
+        finish(result, env.instance, deployment, started, elem(call, 0))
+    end
+  end
 
-    finish(result, env.instance, deployment, started, elem(call, 0))
+  defp call_limits(deployment, env, settings, custom_limits) do
+    (custom_limits || limits(deployment.manifest, settings))
+    |> Map.put(:nested, env.depth > 0)
+    |> bound_queue_wait(env)
+  end
+
+  defp submit_and_await(%Deployment{wasm: prepared} = deployment, env, call, limits, settings, started) do
+    tag = :erlang.unique_integer([:positive])
+
+    case Native.invoke(prepared, call, limits, self(), tag) do
+      {:ok, ticket} ->
+        wait_ms = limits.timeout_ms + limits.queue_wait_ms + settings.grace_ms
+        ctx = %{env: env, deployment: deployment, limits: limits, wait_ms: wait_ms, started: started}
+        {await(tag, ctx, {ticket, limits.queue_wait_ms}), :queue_timeout}
+
+      # The gate that refused: the queue is full, or a call between workers found `max_nested_calls`.
+      {:error, gate} when gate in [:queue_full, :nested_calls] ->
+        {{{:error, :overloaded}, "", nil}, if(gate == :queue_full, do: :worker_queue, else: gate)}
+    end
   end
 
   # A call waits in the queue at most until the request deadline (`Atanor.Admission`). A call that a guest
@@ -533,31 +622,60 @@ defmodule Atanor.Wasm do
     {:http, r.method, r.scheme, authority, path, r.headers, r.body}
   end
 
-  # `queue` is `{ticket, queue_wait_ms}` while the call may still be queued: a host call or the result says
-  # a thread took it. At `queue_wait_ms` the call is taken back unless a thread started it meanwhile.
-  defp await(tag, env, wait_ms, started, queue) do
-    elapsed = System.convert_time_unit(System.monotonic_time() - started, :native, :millisecond)
+  # `queue` is `{ticket, queue_wait_ms}` while the call may still be queued: a host call, stream head, or
+  # result says a thread took it. At `queue_wait_ms` the call is taken back unless a thread started it meanwhile.
+  defp await(tag, ctx, queue) do
+    elapsed = elapsed_ms(ctx.started)
 
     receive do
       {:atanor_wasm, ^tag, :host, id, op, args} ->
-        Native.host_reply(id, Host.handle(env, op, args, max(wait_ms - elapsed, 0)))
-        await(tag, env, wait_ms, started, nil)
+        reply_host(ctx, id, op, args, elapsed)
+        await(tag, ctx, nil)
+
+      {:atanor_wasm, ^tag, :stream_head, status, headers, ctrl} ->
+        start_stream(tag, ctx, status, headers, ctrl)
 
       {:atanor_wasm, ^tag, :done, result, stderr, timing} ->
         {result, stderr, timing}
     after
-      max(next_timeout(wait_ms, queue) - elapsed, 0) ->
-        case queue do
-          {ticket, _} ->
-            if Native.withdraw(ticket),
-              do: {{:error, :overloaded}, "", nil},
-              else: await(tag, env, wait_ms, started, nil)
-
-          nil ->
-            {{:error, {:limit, :timeout}}, "", nil}
-        end
+      max(next_timeout(ctx.wait_ms, queue) - elapsed, 0) ->
+        await_timeout(tag, ctx, queue)
     end
   end
+
+  defp reply_host(ctx, id, op, args, elapsed) do
+    Native.host_reply(id, Host.handle(ctx.env, op, args, max(ctx.wait_ms - elapsed, 0)))
+  end
+
+  defp elapsed_ms(started),
+    do: System.convert_time_unit(System.monotonic_time() - started, :native, :millisecond)
+
+  defp start_stream(tag, ctx, status, headers, ctrl) do
+    stream_ref = make_ref()
+
+    args = %{
+      ctrl: ctrl,
+      tag: tag,
+      consumer: self(),
+      ref: stream_ref,
+      env: ctx.env,
+      deployment: ctx.deployment,
+      limits: ctx.limits,
+      started: ctx.started
+    }
+
+    {pid, mref} = spawn_monitor(Stream, :run, [args])
+    Native.stream_attach(ctrl, pid)
+    {:stream_response, Response.stream(status, headers, HTTPStream.new(pid, stream_ref, monitor: mref))}
+  end
+
+  defp await_timeout(tag, ctx, {ticket, _}) do
+    if Native.withdraw(ticket),
+      do: {{:error, :overloaded}, "", nil},
+      else: await(tag, ctx, nil)
+  end
+
+  defp await_timeout(_tag, _ctx, nil), do: {{:error, {:limit, :timeout}}, "", nil}
 
   defp next_timeout(wait_ms, nil), do: wait_ms
   defp next_timeout(_wait_ms, {_ticket, queue_wait_ms}), do: queue_wait_ms
@@ -578,6 +696,12 @@ defmodule Atanor.Wasm do
       <<codepoint::utf8>> -> "\\u{" <> Integer.to_string(codepoint, 16) <> "}"
     end)
   end
+
+  @doc false
+  # Records telemetry and stderr for a streaming HTTP call once its guest finishes.
+  @spec finish_stream({term, binary, list | nil}, atom, Deployment.t(), integer) :: term
+  def finish_stream(outcome, instance, deployment, started),
+    do: finish(outcome, instance, deployment, started, :http)
 
   defp finish({result, stderr, timing}, instance, deployment, started, call) do
     worker = Deployment.worker(deployment)

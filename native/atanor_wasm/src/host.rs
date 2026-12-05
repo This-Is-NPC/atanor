@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use rustler::{Atom, Encoder, LocalPid, OwnedEnv};
 use tokio::sync::oneshot;
@@ -125,10 +125,30 @@ pub enum Reply {
     Err { kind: String, message: String },
 }
 
+/// Swappable recipient pid for a guest call. Starts as the caller pid and
+/// switches atomically to the `Atanor.Wasm.Stream` producer pid if an HTTP
+/// response promotes to streaming.
+#[derive(Clone)]
+pub struct TargetPid(Arc<Mutex<LocalPid>>);
+
+impl TargetPid {
+    pub fn new(pid: LocalPid) -> Self {
+        Self(Arc::new(Mutex::new(pid)))
+    }
+
+    pub fn get(&self) -> LocalPid {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn set(&self, pid: LocalPid) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = pid;
+    }
+}
+
 /// Where a guest's host calls go.
 #[derive(Clone)]
 pub struct Link {
-    pub pid: LocalPid,
+    pub pid: TargetPid,
     pub tag: u64,
     pub deadline: Instant,
     /// When true (pure `route-key` execution), every host call is immediately
@@ -152,7 +172,8 @@ impl Link {
         lock_pending().insert(id, tx);
         stats::bump(&stats::HOST_CALLS);
 
-        let sent = OwnedEnv::new().send_and_clear(&self.pid, |env| {
+        let target = self.pid.get();
+        let sent = OwnedEnv::new().send_and_clear(&target, |env| {
             (
                 atoms::atanor_wasm(),
                 self.tag,

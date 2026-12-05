@@ -158,7 +158,9 @@ defmodule Atanor.Config.Defaults do
     max_cell_message_bytes: 1_048_576,
     route_key_timeout_ms: 100,
     route_key_cpu_ms: 10,
-    route_key_fuel: 10_000_000
+    route_key_fuel: 10_000_000,
+    tcp: false,
+    max_tcp_state_bytes: 65_536
   }
 
   @channels %{

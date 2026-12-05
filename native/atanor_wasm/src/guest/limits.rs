@@ -225,6 +225,11 @@ impl CpuMeter {
     pub fn take_yielded(&self) -> bool {
         self.yielded.swap(false, Ordering::Relaxed)
     }
+
+    /// Read-only check of whether the current poll yielded cooperatively on an epoch tick.
+    pub fn is_yielded(&self) -> bool {
+        self.yielded.load(Ordering::Relaxed)
+    }
 }
 
 /// Ensures `CpuMeter::leave` runs when a poll yields or unwinds via panic.
