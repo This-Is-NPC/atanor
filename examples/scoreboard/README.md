@@ -72,6 +72,6 @@ The repository keeps the compiled component next to its manifest:
 
    The output names the package and the active version of `scoreboard`.
 
-To change the `x-scoreboard-version` header, the component must be built again with
-`SCOREBOARD_VERSION` set. Building the guest needs the repository's WIT packages, which are a
-contributor step: see [how-to-build-and-test.md](../../docs/how-to-build-and-test.md).
+To change the `x-scoreboard-version` header, rebuild the component with
+`SCOREBOARD_VERSION` set (`mise run build:scoreboard`, using `sdk/rust/atanor-sdk`):
+see [how-to-build-and-test.md](../../docs/how-to-build-and-test.md).

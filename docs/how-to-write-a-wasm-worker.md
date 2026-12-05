@@ -8,9 +8,11 @@ and calls it. For the native kind, see
 [how-to-write-a-native-worker.md](how-to-write-a-native-worker.md); deploying
 works the same way ([how-to-deploy-a-worker.md](how-to-deploy-a-worker.md)).
 
-A WASM worker is a component that exports `wasi:http/incoming-handler`. This
-guide uses Rust (the `wasm32-wasip2` target, with the `wasi` crate 0.14 and
-`wit-bindgen` 0.51).
+A WASM worker is a WebAssembly component that exports
+`wasi:http/incoming-handler`. In Rust, use the in-repo `atanor-sdk` crate
+(`sdk/rust/atanor-sdk`), which generates bindings directly from Atanor's
+canonical WIT `0.2.0` interfaces (`wit/` and `wit/v0.2/`) with no copied `.wit`
+files and no boilerplate WASI plumbing.
 
 ## Prerequisites
 
@@ -21,8 +23,9 @@ guide uses Rust (the `wasm32-wasip2` target, with the `wasi` crate 0.14 and
 ## Steps
 
 1. Write the guest. This one answers every request with its path. Put it in a
-   project directory, `hello/guest/`. `guest/Cargo.toml` has
-   `crate-type = ["cdylib"]` and `wasi = "0.14"`:
+   project directory, `hello/guest/`. `guest/Cargo.toml` sets
+   `crate-type = ["cdylib"]` and depends on `atanor-sdk` with no extra features
+   (matching a worker with no grants):
 
    ```toml
    [package]
@@ -34,34 +37,28 @@ guide uses Rust (the `wasm32-wasip2` target, with the `wasi` crate 0.14 and
    crate-type = ["cdylib"]
 
    [dependencies]
-   wasi = "0.14"
+   atanor-sdk = { path = "../../../sdk/rust/atanor-sdk", default-features = false }
    ```
 
    The source is `guest/src/lib.rs`:
 
    ```rust
-   use wasi::exports::http::incoming_handler::Guest;
-   use wasi::http::proxy::export;
-   use wasi::http::types::{Fields, IncomingRequest, OutgoingBody, OutgoingResponse, ResponseOutparam};
+   use atanor_sdk::{export_http, HttpHandler, Request, Response};
 
    struct Hello;
 
-   impl Guest for Hello {
-       fn handle(request: IncomingRequest, out: ResponseOutparam) {
-           let path = request.path_with_query().unwrap_or_default();
-           let headers = Fields::from_list(&[("content-type".to_string(), b"text/plain".to_vec())]).unwrap();
-           let response = OutgoingResponse::new(headers);
-           let body = response.body().unwrap();
-           ResponseOutparam::set(out, Ok(response));
-
-           let stream = body.write().unwrap();
-           stream.blocking_write_and_flush(format!("hello from wasm, you asked for {path}\n").as_bytes()).unwrap();
-           drop(stream);
-           OutgoingBody::finish(body, None).unwrap();
+   impl HttpHandler for Hello {
+       fn handle(request: Request) -> Response {
+           let target = if request.query().is_empty() {
+               request.path().to_string()
+           } else {
+               format!("{}?{}", request.path(), request.query())
+           };
+           Response::ok(format!("hello from wasm, you asked for {target}\n"))
        }
    }
 
-   export!(Hello);
+   export_http!(Hello);
    ```
 
 2. Build it and put the component next to the manifest, in `hello/`:
@@ -69,7 +66,7 @@ guide uses Rust (the `wasm32-wasip2` target, with the `wasi` crate 0.14 and
    ```sh
    cd hello/guest
    cargo build --release --target wasm32-wasip2
-   cp target/wasm32-wasip2/release/hello_guest.wasm ..
+   cp target/wasm32-wasip2/release/hello_guest.wasm ../hello.wasm
    cd ..
    ```
 
@@ -107,52 +104,131 @@ guide uses Rust (the `wasm32-wasip2` target, with the `wasi` crate 0.14 and
    hello from wasm, you asked for /hello/world?x=1
    ```
 
+## Feature flags and grant minimality
+
+Atanor checks every component's imports and exports against its `atanor.json`
+grants when activating a deployment. Importing an ungranted interface fails
+with `{:not_granted, {:import, name}}`, and granting a handler binding without
+exporting it fails with `{:missing_export, name}`.
+
+`atanor-sdk` keeps imports minimal through Cargo features and per-handler
+export macros. Enable only the features your manifest grants:
+
+| Cargo feature | WIT interface(s) | Export macro | Manifest grant |
+| --- | --- | --- | --- |
+| *(always on)* | `wasi:http/incoming-handler` | `export_http!` or `export_http_stream!` | `routes` |
+| `json` *(default)* | *(none; `serde_json` helpers)* | — | — |
+| `sql` | `atanor:cell/sql@0.2.0` | — | `bindings.cells` |
+| `feed` *(implies `sql`)* | `atanor:cell/feed@0.2.0` | — | `bindings.feed: true` + `bindings.cells` |
+| `jobs` *(implies `sql`)* | `atanor:cell/jobs@0.1.0`, `atanor:worker/job-handler@0.2.0` | `export_job!` | `bindings.jobs: true` + `bindings.cells` |
+| `alarms` | `atanor:cell/alarms@0.1.0`, `atanor:worker/alarm-handler@0.1.0` | `export_alarm!` | `bindings.alarms: true` + `bindings.cells` |
+| `sockets` | `atanor:cell/sockets@0.1.0`, `atanor:worker/socket-handler@0.1.0`, optional `atanor:worker/socket-local@0.1.0` | `export_socket!`, optional `export_socket_local!` | `bindings.sockets: true` + `bindings.cells` |
+| `secrets` | `atanor:config/secrets@0.1.0` | — | `bindings.secrets` |
+| `call` | `atanor:worker/call@0.1.0` | — | `bindings.workers` |
+| `outbound` | `wasi:http/outgoing-handler` | — | `http.allow` |
+| `route-key` | `atanor:worker/route-key@0.2.0` | `export_route_key!` | `route_key: "wasm"` |
+| `tcp` | `atanor:worker/tcp-handler@0.2.0` | `export_tcp!` | `routes: [{"tcp": ...}]` + node `wasm.tcp: true` |
+
+With the default `json` feature enabled, `Request::json::<T>()` deserializes a
+JSON request body and `Response::json(status, &value)` serializes a JSON
+response. Use `default-features = false` for minimal workers that do not need
+`serde_json` (as in [examples/hello-wasm](../examples/hello-wasm) and
+[examples/load-plain](../examples/load-plain)).
+
+## Stream HTTP responses and SSE
+
+To stream chunks incrementally or serve Server-Sent Events (`text/event-stream`),
+implement `HttpStreamHandler` and export it with `export_http_stream!`. One
+worker can handle both buffered routes (`response.send(...)`) and streaming
+routes (`response.start(...)` or `response.start_sse()`):
+
+```rust
+use atanor_sdk::{export_http_stream, HttpStreamHandler, Request, Response, ResponseStream, SseEvent};
+
+struct Streamer;
+
+impl HttpStreamHandler for Streamer {
+    fn handle(request: Request, response: ResponseStream) {
+        match request.path() {
+            "/events" => {
+                let Ok(mut sse) = response.start_sse() else { return };
+                for i in 1..=3 {
+                    let event = SseEvent::data(format!("event-{i}"))
+                        .id(i.to_string())
+                        .event("tick");
+                    if sse.send(&event).is_err() {
+                        return;
+                    }
+                }
+                let _ = sse.finish();
+            }
+            _ => {
+                let _ = response.send(Response::ok("buffered reply"));
+            }
+        }
+    }
+}
+
+export_http_stream!(Streamer);
+```
+
+`StreamWriter` splits writes into WASI-compliant 4 KiB chunks and closes the
+underlying stream before finishing the `OutgoingBody`.
+
 ## Use bindings
 
-A component uses a cell, a secret, another worker or outbound HTTP by
-importing an interface, and only if the manifest grants it. The interfaces
-are in the [wit/](https://github.com/This-Is-NPC/atanor/tree/master/wit) folder of the repository (take the folder at the tag of
-the release you run): `atanor:cell/sql@0.1.0`, `atanor:config/secrets@0.1.0`
-and `atanor:worker/call@0.1.0`; outbound HTTP is the standard
-`wasi:http/outgoing-handler`.
+A component uses a cell, the change feed, a secret, another worker or outbound
+HTTP by enabling the matching `atanor-sdk` feature and granting it in
+`atanor.json`.
 
-1. In the guest's WIT world, import the interface and generate bindings with
-   `wit-bindgen`. Copy the Atanor interfaces into `guest/wit/`, next to a
-   world file. This world imports the SQL interface and includes the WASI HTTP
-   world, whose WIT (WASI 0.2.12) goes in `guest/wit/deps/`:
+1. Enable `sql` in `guest/Cargo.toml`:
 
-   ```wit
-   world worker {
-     include wasi:http/proxy@0.2.12;
-     import atanor:cell/sql@0.1.0;
-   }
+   ```toml
+   [dependencies]
+   atanor-sdk = { path = "../../../sdk/rust/atanor-sdk", features = ["sql"] }
    ```
-2. Call it. A cell is addressed by `{namespace, key}`:
+
+2. Call it. A cell is addressed by `(namespace, key)` via `Cell::new`:
 
    ```rust
-   use bindings::atanor::cell::sql::{self, Address, Value};
+   use atanor_sdk::{Cell, Statement, Value};
 
-   let cell = Address { namespace: "notes".into(), key: "alice".into() };
-   sql::execute(&cell, "INSERT INTO notes (body) VALUES (?)", &[Value::Text("hi".into())])?;
-   let rows = sql::query(&cell, "SELECT body FROM notes", &[])?;
+   let cell = Cell::new("notes", "alice");
+   cell.execute("INSERT INTO notes (body) VALUES (?)", &[Value::from("hi")])?;
+   let rows = cell.query("SELECT body FROM notes", &[])?;
+   let strong = cell.query_strong("SELECT body FROM notes", &[])?;
+   let bounded = cell.query_bounded("SELECT body FROM notes", &[], 5_000)?;
    ```
 
    Each `sql` string is one statement: a second statement after it fails with
    `failed("multiple_statements: ...")` and nothing runs. The host holds the
    transaction, so `BEGIN`, `COMMIT`, `END` and `ROLLBACK` fail with
    `failed("not_authorized: ...")`.
-   `batch` runs several statements in one transaction. The results of all its
-   statements together may not pass the node's `wasm.max_batch_bytes` (64 MiB by
-   default): past it the batch is rolled back and fails with
-   `failed("batch_too_large: ...")`. For a namespace that
-   declares `partitions`, `sql::partition(&logical, &partition_key)` returns the
-   address to use ([how-to-partition-a-cell.md](how-to-partition-a-cell.md)).
-   `sql::query_bounded(&cell, sql, &params, max_lag_ms)` is a read that accepts
-   data up to that many milliseconds old and may be answered by a replica on the
-   node ([how-to-read-from-replicas.md](how-to-read-from-replicas.md)); `query`
-   is always strong. A component that does not import `query-bounded` still loads.
+   `cell.batch(&[Statement::sql(...), ...])` runs several statements in one
+   transaction. The results of all its statements together may not pass the
+   node's `wasm.max_batch_bytes` (64 MiB by default): past it the batch is
+   rolled back and fails with `failed("batch_too_large: ...")`.
+   For a namespace that declares `partitions`, `cell.partition(partition_key)`
+   returns the physical `Cell` to query
+   ([how-to-partition-a-cell.md](how-to-partition-a-cell.md)).
+   `query_strong` verifies the cell lease (`verify_lease: true`), seeing every
+   acknowledged write including right after a takeover; `query_bounded` accepts
+   data up to `max_lag_ms` old and may be answered by a local replica
+   ([how-to-read-from-replicas.md](how-to-read-from-replicas.md)).
+   `SqlError::http_status()` maps `NotGranted` to `403`, retryable failures
+   (`overloaded`, `busy`, `store_unavailable`) to `503`, and other failures to
+   `500`.
+
+   With feature `feed` and `"feed": true`, `atanor_sdk::feed::feed_position()`
+   and `atanor_sdk::feed::changes(namespace, position, limit)` poll the
+   namespace change feed (`atanor:cell/feed@0.2.0`). With feature `secrets`,
+   `atanor_sdk::secrets::get("NAME")` reads an operator secret. With feature
+   `call`, `atanor_sdk::call::call("other", &CallRequest::get("/"))` invokes
+   another worker. With feature `outbound`, `atanor_sdk::outbound::get(url)`
+   and `outbound::fetch(&req)` call `wasi:http/outgoing-handler`.
    `sockets::send_to_cell` takes messages up to `wasm.max_cell_message_bytes`
    (1 MiB by default).
+
 3. Grant it in the manifest, with the same names as for a native worker:
 
    ```json
@@ -161,108 +237,183 @@ and `atanor:worker/call@0.1.0`; outbound HTTP is the standard
 
 ## Run code at a later time and serve WebSockets
 
-Jobs use the same export model: grant `"jobs": true`, import
-`atanor:cell/jobs@0.1.0` (`enqueue`, `enqueue-batch`) and export
-`atanor:worker/job-handler@0.1.0`. See
-[how-to-use-jobs.md](how-to-use-jobs.md).
+A component receives jobs, alarms and WebSockets by exporting a handler. The
+manifest grants the binding and the component exports the matching interface;
+activation refuses a mismatch (see Troubleshooting). Each call to a handler
+runs in a fresh instance under the limits below, so a handler keeps nothing in
+memory between calls: keep state in cells.
 
-A component receives alarms and WebSockets by exporting a handler. The
-manifest grants the binding and the component exports the matching
-interface; activation refuses a mismatch (see Troubleshooting). Each call to a
-handler runs in a fresh instance under the limits below, so a handler keeps
-nothing in memory between calls: keep state in cells.
-
-**Alarms.** Set `"alarms": true` and grant the cell's namespace. The guest
-sets its alarm with `atanor:cell/alarms` and handles it by exporting
-`atanor:worker/alarm-handler`. Add to the guest's world file:
-
-```wit
-world worker {
-  include wasi:http/proxy@0.2.12;
-  import atanor:cell/sql@0.1.0;
-  import atanor:cell/alarms@0.1.0;
-  export atanor:worker/alarm-handler@0.1.0;
-}
-```
+**Jobs.** Enable feature `jobs`, set `"jobs": true` in `atanor.json`, enqueue
+with `cell.enqueue(&NewJob::new(...))` or `cell.enqueue_batch(&stmts, &job)`,
+and export `atanor:worker/job-handler@0.2.0` with `export_job!`:
 
 ```rust
-use bindings::atanor::cell::alarms;
-use bindings::atanor::cell::sql::{self, Address, Value};
-use bindings::exports::atanor::worker::alarm_handler::Guest as AlarmHandler;
+use atanor_sdk::{export_job, Job, JobError, JobHandler, Value};
+
+impl JobHandler for Handler {
+    fn handle_job(job: Job) -> Result<(), JobError> {
+        job.cell()
+            .execute(
+                "INSERT INTO processed (id, kind) VALUES (?, ?)",
+                &[Value::from(job.id), Value::from(job.kind)],
+            )
+            .map(|_| ())
+            .map_err(JobError::from_sql)
+    }
+}
+
+export_job!(Handler);
+```
+
+`JobError::app(...)` consumes one of `max_attempts`; `JobError::infra(...)`
+refunds the attempt and retries with infrastructure backoff up to
+`infrastructure_timeout_ms`. `JobError::from_sql` classifies retryable SQL
+errors (`overloaded`, `busy`, `store_unavailable`) as `Infra` and other SQL
+errors as `App`. See [how-to-use-jobs.md](how-to-use-jobs.md) and
+[examples/scoreboard](../examples/scoreboard/README.md).
+
+**Alarms.** Enable feature `alarms`, set `"alarms": true`, and grant the cell's
+namespace:
+
+```rust
+use atanor_sdk::alarms;
+use atanor_sdk::{export_alarm, Alarm, AlarmHandler, Value};
 
 // In the HTTP handler: fire in three seconds, with "ping" as the payload.
 alarms::set_alarm("hits", "alice", now_ms + 3_000, b"ping")?;
 
 impl AlarmHandler for Handler {
-    fn handle_alarm(namespace: String, key: String, payload: Vec<u8>) -> Result<(), String> {
-        let cell = Address { namespace, key };
-        sql::execute(&cell, "INSERT INTO fires (payload) VALUES (?)", &[Value::Text(String::from_utf8_lossy(&payload).into_owned())])
+    fn handle_alarm(alarm: Alarm) -> Result<(), String> {
+        let body = String::from_utf8_lossy(&alarm.payload).into_owned();
+        alarm
+            .cell()
+            .execute("INSERT INTO fires (payload) VALUES (?)", &[Value::from(body)])
             .map(|_| ())
             .map_err(|_| "cannot write the cell".to_string())
     }
 }
+
+export_alarm!(Handler);
 ```
 
 `Ok(())` finishes the alarm. An `Err`, a trap or a limit is retried with
 backoff, so handlers must be safe to repeat
 ([how-to-use-alarms.md](how-to-use-alarms.md)).
 
-**WebSockets.** Export `atanor:worker/socket-handler`; every request with
-`Upgrade: websocket` on the worker's route is upgraded. To send to other
-sockets, set `"sockets": true`, grant the namespace and import
-`atanor:cell/sockets@0.1.0`.
-
-```wit
-world worker {
-  include wasi:http/proxy@0.2.12;
-  import atanor:cell/sockets@0.1.0;
-  export atanor:worker/socket-handler@0.1.0;
-}
-```
+**WebSockets.** Enable feature `sockets`, set `"sockets": true`, grant the
+namespace, and export `atanor:worker/socket-handler@0.1.0` with
+`export_socket!`; every request with `Upgrade: websocket` on the worker's route
+is upgraded:
 
 ```rust
-use bindings::atanor::cell::sockets;
-use bindings::exports::atanor::worker::socket_handler::{
-    Frame, Guest as SocketHandler, Incoming, Reply, Request, Upgrade,
-};
+use atanor_sdk::sockets;
+use atanor_sdk::{export_socket, Incoming, Reply, SocketHandler};
 
 impl SocketHandler for Handler {
-    // The socket id is the same in every call of one connection.
-    fn on_open(_socket: String, _request: Request) -> Result<Upgrade, String> {
-        Ok(Upgrade::Accept)
-    }
-
     fn on_message(_socket: String, message: Incoming) -> Result<Reply, String> {
-        let frames = match message {
+        match message {
             Incoming::Text(t) if t == "join" => {
                 sockets::attach("rooms", "lobby").map_err(|_| "cannot attach".to_string())?;
-                vec![Frame::Text("joined".into())]
+                Ok(Reply::text("joined"))
             }
             Incoming::Text(t) => {
-                sockets::send_to_cell("rooms", "lobby", t.as_bytes()).map_err(|_| "cannot send".to_string())?;
-                vec![]
+                sockets::send_to_cell("rooms", "lobby", t.as_bytes())
+                    .map_err(|_| "cannot send".to_string())?;
+                Ok(Reply::empty())
             }
             // A message sent to a cell the socket is attached to.
-            Incoming::Cell(bytes) => vec![Frame::Text(String::from_utf8_lossy(&bytes).into_owned())],
-            Incoming::Binary(_) => vec![],
-        };
-        Ok(Reply { frames, close: false })
+            Incoming::Cell(bytes) => {
+                Ok(Reply::text(String::from_utf8_lossy(&bytes).into_owned()))
+            }
+            Incoming::Binary(_) => Ok(Reply::empty()),
+        }
     }
-
-    fn on_close(_socket: String) {}
 }
+
+export_socket!(Handler);
 ```
 
-`on-open` may return `Upgrade::Reject(response)` to answer the request
-instead. It runs before the socket exists, so attach in `on-message`. An
-error from `on-message` closes the socket with code 1011; `close: true` closes
-it with 1000 after the frames.
+Override `on_open` to return `Upgrade::Reject(response.into())` when refusing
+an upgrade; `on_open` runs before the socket exists, so attach in `on_message`.
+An error from `on_message` closes the socket with code 1011;
+`Reply::text("bye").close()` closes it with 1000 after sending the frames.
 See [how-to-use-websockets.md](how-to-use-websockets.md) for the limits and
-the delivery rules. For messages that are never stored (cursors, presence), the
-same import has `join-channel`, `publish` and `channel-members`, and the optional
-export `atanor:worker/socket-local` handles client frames without a call on the
-owner: see
-[how-to-share-ephemeral-messages.md](how-to-share-ephemeral-messages.md).
+the delivery rules. For ephemeral messages (cursors, presence), `sockets` also
+provides `join_channel`, `leave_channel`, `publish` and `channel_members`, and
+`export_socket_local!` optionally exports `atanor:worker/socket-local@0.1.0`
+to handle client frames on the node holding the socket without calling the cell
+owner ([how-to-share-ephemeral-messages.md](how-to-share-ephemeral-messages.md)).
+
+## Route keys and opt-in TCP
+
+**WASM route keys.** Enable feature `route-key`, set `"route_key": "wasm"` (or
+`{"wasm": true, ...}`) in `atanor.json`, and export `atanor:worker/route-key@0.2.0`
+with `export_route_key!`. The callback runs on ingress with an empty grant set
+and tight CPU/timeout limits:
+
+```rust
+use atanor_sdk::{export_route_key, CellRoute, RouteKeyHandler, RouteRequest};
+
+impl RouteKeyHandler for Handler {
+    fn route_key(request: RouteRequest) -> Option<CellRoute> {
+        let segments = request.path_segments();
+        let room = *segments.get(1)?;
+        if request.method == "GET" {
+            Some(CellRoute::bounded("rooms", room, 5_000))
+        } else {
+            Some(CellRoute::strong("rooms", room))
+        }
+    }
+}
+
+export_route_key!(Handler);
+```
+
+**Opt-in stateless TCP.** Enable feature `tcp`, claim a ThousandIsland listener
+route in `atanor.json` (`{"tcp": {"listener": "echo"}}`), enable `wasm: [tcp: true]`
+(`ATANOR_WASM_TCP=true`) on the node, and export `atanor:worker/tcp-handler@0.2.0`
+with `export_tcp!`:
+
+```rust
+use atanor_sdk::{export_tcp, Action, ConnectInfo, TcpHandler};
+
+impl TcpHandler for Handler {
+    fn on_connect(_info: ConnectInfo) -> Result<Action, String> {
+        Ok(Action::keep_open(b"READY\r\n", Vec::new()))
+    }
+
+    fn on_chunk(_id: String, data: Vec<u8>, state: Vec<u8>) -> Result<Action, String> {
+        if data.starts_with(b"QUIT") {
+            return Ok(Action::close(b"BYE\r\n"));
+        }
+        Ok(Action::keep_open(data, state))
+    }
+}
+
+export_tcp!(Handler);
+```
+
+See [how-to-serve-tcp.md](how-to-serve-tcp.md#serve-tcp-from-a-wasm-worker-opt-in)
+for TLS, STARTTLS, `state` byte limits and listener setup.
+
+## Raw WIT contract
+
+Workers written in other languages (or using `wit-bindgen` directly) bind to
+the canonical WIT files in
+[wit/](https://github.com/This-Is-NPC/atanor/tree/master/wit) and
+[wit/v0.2/](https://github.com/This-Is-NPC/atanor/tree/master/wit/v0.2)
+alongside `wasi:http/proxy@0.2.12`:
+
+- Imports: `atanor:cell/sql@0.2.0` (and `@0.1.0`), `atanor:cell/feed@0.2.0`,
+  `atanor:cell/jobs@0.1.0`, `atanor:cell/alarms@0.1.0`,
+  `atanor:cell/sockets@0.1.0`, `atanor:config/secrets@0.1.0`,
+  `atanor:worker/call@0.1.0`, and `wasi:http/outgoing-handler`.
+- Exports: `wasi:http/incoming-handler`, `atanor:worker/job-handler@0.2.0`
+  (and `@0.1.0`), `atanor:worker/alarm-handler@0.1.0`,
+  `atanor:worker/socket-handler@0.1.0`, `atanor:worker/socket-local@0.1.0`,
+  `atanor:worker/route-key@0.2.0`, and `atanor:worker/tcp-handler@0.2.0`.
+
+## Limits
 
 Limits (design §9): `limits.timeout_ms` (default 30,000; at most the node's
 `max_timeout_ms`, 120,000 by default), `limits.memory_bytes` (default 64 MiB for
@@ -274,9 +425,9 @@ host resources, and each `wasi:http` field set at most `max_field_bytes` (16,384
 bytes. An outbound HTTP request ends with the call's deadline, and its response
 is read up to `calls.fetch_max_bytes` (8,000,000). A guest that exceeds one is stopped and the client gets 504
 (timeout) or 500 (`limit_exceeded`). A node that is out of guest threads
-or calls in flight answers 503. The same limits apply to each alarm and WebSocket call: a
-handler that exceeds one fails its alarm attempt, or closes the socket with
-1011.
+or calls in flight answers 503. The same limits apply to each alarm, job, TCP
+and WebSocket call: a handler that exceeds one fails its alarm or job attempt,
+or closes the socket.
 
 The node keeps pre-mapped slots for the guests' memories and tables (the
 `pooling` engine setting, `true` by default, see
@@ -295,13 +446,14 @@ in memory, see [cell-cost.md](cell-cost.md).
 ## Troubleshooting
 
 - **The worker is not applied and the log says `{:not_granted, {:import,
-  "atanor:cell/sql@0.1.0"}}`.** The component imports an interface the
-  manifest does not grant. Add the binding, or remove the call. The same
-  applies to `wasi:http/outgoing-handler` without `http.allow`.
+  "atanor:cell/sql@0.2.0"}}`.** The component imports an interface the
+  manifest does not grant. Add the binding, or remove the `atanor-sdk` feature
+  and call. The same applies to `wasi:http/outgoing-handler` without
+  `http.allow` and `atanor:cell/feed@0.2.0` without `bindings.feed`.
 - **`{:missing_export, "atanor:worker/alarm-handler@0.1.0"}`** (or
-  `socket-handler`). The manifest has `"alarms": true` (or `"sockets": true`)
-  but the component does not export the handler. Export it, or remove the
-  grant.
+  `socket-handler`, `job-handler`, `route-key`, `tcp-handler`). The manifest
+  grants the binding but the component does not export the handler. Invoke the
+  matching `export_*!` macro, or remove the grant.
 - **`:wasm_tcp_disabled`** or **`{:unsupported_for_wasm, :ranch}`.** WASM TCP
   listeners require `wasm: [tcp: true]` (`ATANOR_WASM_TCP=true`) on the node
   and use ThousandIsland with `atanor:worker/tcp-handler@0.2.0`; Ranch
