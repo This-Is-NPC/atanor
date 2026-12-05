@@ -49,13 +49,58 @@ defmodule Atanor.Cell do
   """
   @spec query(atom, address, String.t(), list, keyword) :: {:ok, map} | {:error, term}
   def query(instance, address, sql, params \\ [], opts \\ []),
-    do:
-      call(
-        instance,
-        address,
-        :read,
-        &within_deadline(&1, &2, :read, opts, fn opts -> Alambique.query(&1, &2, sql, params, opts) end)
-      )
+    do: call(instance, address, :read, &run_query(instance, &1, &2, {sql, params, opts}))
+
+  defp run_query(instance, alambique, id, {sql, params, opts} = query) do
+    result = within_deadline(alambique, id, :read, opts, &Alambique.query(alambique, id, sql, params, &1))
+
+    with {:error, reason} <- result,
+         true <- fallback_to_peer?(reason, opts) do
+      peer_query(instance, alambique, id, query, result)
+    else
+      _ -> result
+    end
+  end
+
+  defp fallback_to_peer?(reason, opts) do
+    Node.list() != [] and opts[:verify_lease] != true and
+      Keyword.get(opts, :consistency, :strong) == :strong and
+      store_unreadable?(reason)
+  end
+
+  defp store_unreadable?(:store_unavailable), do: true
+  defp store_unreadable?({:lease_unreadable, _}), do: true
+  defp store_unreadable?({:store, _}), do: true
+  defp store_unreadable?(_), do: false
+
+  defp peer_query(instance, alambique, id, query, error) do
+    with {:ok, peer} <- Alambique.owner(alambique, id, peers: true),
+         true <- peer != node() and not Detector.blocked?(instance, peer) do
+      call_peer_query(instance, peer, {alambique, id, query}, error)
+    else
+      _ -> error
+    end
+  end
+
+  defp call_peer_query(instance, peer, {alambique, id, {sql, params, opts}}, error) do
+    timeout = peer_query_timeout(instance, opts)
+    call_opts = Keyword.put(opts, :timeout, timeout)
+
+    try do
+      :erpc.call(peer, Alambique, :query, [alambique, id, sql, params, call_opts], timeout)
+    catch
+      _, _ -> error
+    end
+  end
+
+  defp peer_query_timeout(instance, opts) do
+    base = opts[:timeout] || Registry.config(instance).routing.remote_timeout_ms
+
+    case deadline_left(:read) do
+      :infinity -> base
+      left -> min(max(left, 1), base)
+    end
+  end
 
   @doc "Runs a write statement. See `Alambique.execute/5`."
   @spec execute(atom, address, String.t(), list, keyword) :: {:ok, map} | {:error, term}

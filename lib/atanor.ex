@@ -174,7 +174,10 @@ defmodule Atanor do
       `:owner_check_ms` (1000, how long a read of a cell's lease is trusted
       before a handler starts), `:owner_check_cells` (10 000, also the cells whose
       lease the fence remembers; at the bound a sixteenth of the entries goes, so keep
-      it above the cells a node serves within `:owner_check_ms`), `:fence` (true, kill a job or alarm handler at
+      it above the cells a node serves within `:owner_check_ms`), `:owner_check_fail_closed`
+      (false; true refuses requests with 503 `store_unavailable` when the lease cannot
+      be read during a store outage instead of continuing to serve while the local lease
+      is valid), `:fence` (true, kill a job or alarm handler at
       the end of this node's lease, design §8.13), `:fence_check_ms` (1 000, how
       often the fence reads the lease; also the timeout of the read),
       `:fence_defer_after_takeover` (true, start no job or alarm handler on a cell

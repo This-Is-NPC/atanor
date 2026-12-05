@@ -88,17 +88,27 @@ defmodule Atanor.DetectorTest do
     config = build.([])
     assert %{enabled: true, quorum: true, settle_ms: 2_000, attempts: 3, timeout_ms: nil} = config.takeover
 
-    assert %{attempts: 3, retry_ms: 50, remote_timeout_ms: 60_000, owner_check: true, owner_check_ms: 1_000} =
-             config.routing
+    assert %{
+             attempts: 3,
+             retry_ms: 50,
+             remote_timeout_ms: 60_000,
+             owner_check: true,
+             owner_check_ms: 1_000,
+             owner_check_fail_closed: false
+           } = config.routing
 
     assert %{drain_timeout_ms: 15_000, drain_concurrency: 64, shutdown_ms: 75_000, connections_ms: 15_000} = config.stop
 
     config =
-      build.(takeover: [enabled: false, timeout_ms: 5_000], stop: [drain_concurrency: 8], routing: [retry_ms: 10])
+      build.(
+        takeover: [enabled: false, timeout_ms: 5_000],
+        stop: [drain_concurrency: 8],
+        routing: [retry_ms: 10, owner_check_fail_closed: true]
+      )
 
     assert %{enabled: false, timeout_ms: 5_000} = config.takeover
     assert %{drain_concurrency: 8} = config.stop
-    assert %{retry_ms: 10} = config.routing
+    assert %{retry_ms: 10, owner_check_fail_closed: true} = config.routing
 
     assert %{concurrency: 8, page_size: 100, timeout_ms: nil} = config.migrate
     assert %{page_size: 5} = build.(migrate: [page_size: 5]).migrate
@@ -110,6 +120,7 @@ defmodule Atanor.DetectorTest do
           [takeover: [attempts: 0]],
           [takeover: [unknown: 1]],
           [routing: [attempts: -1]],
+          [routing: [owner_check_fail_closed: 1]],
           [stop: [shutdown_ms: nil]],
           [stop: :nope]
         ] do
