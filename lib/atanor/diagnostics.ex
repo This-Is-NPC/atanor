@@ -24,24 +24,29 @@ defmodule Atanor.Diagnostics do
   @pending "pending"
 
   @doc false
+  @spec child_spec(Config.t()) :: Supervisor.child_spec()
   def child_spec(%Config{} = config) do
     %{id: __MODULE__, start: {__MODULE__, :start_link, [config]}, restart: :permanent}
   end
 
   @doc false
+  @spec start_link(Config.t()) :: GenServer.on_start()
   def start_link(%Config{} = config), do: GenServer.start_link(__MODULE__, config, name: name(config.name))
 
   @doc "The process name of the instance's diagnostics."
+  @spec name(atom) :: atom
   def name(instance), do: Module.concat(instance, Diagnostics)
 
   @doc false
   # Called by `Atanor.Diagnostics.Breadcrumb` when a unit file is created.
+  @spec track(atom, pid, Path.t()) :: :ok
   def track(instance, pid, path) do
     if whereis(instance), do: GenServer.cast(name(instance), {:track, pid, path})
     :ok
   end
 
   @doc false
+  @spec untrack(atom, Path.t()) :: :ok
   def untrack(instance, path) do
     if whereis(instance), do: GenServer.cast(name(instance), {:untrack, path})
     :ok
@@ -92,6 +97,7 @@ defmodule Atanor.Diagnostics do
   end
 
   @doc "The store key of a crash report."
+  @spec report_key(String.t(), String.t()) :: String.t()
   def report_key(node, id), do: "crashes/#{node}/#{id}"
 
   # -- server -----------------------------------------------------------------
@@ -102,8 +108,8 @@ defmodule Atanor.Diagnostics do
     Process.flag(:trap_exit, true)
     units = Path.join(config.diagnostics.dir, @units)
     pending = Path.join(config.diagnostics.dir, @pending)
-    File.mkdir_p(units)
-    File.mkdir_p(pending)
+    _ = File.mkdir_p(units)
+    _ = File.mkdir_p(pending)
 
     {files, truncated} =
       if config.diagnostics.enabled, do: take_files(units, config.diagnostics.max_files), else: {[], 0}
@@ -163,7 +169,7 @@ defmodule Atanor.Diagnostics do
         {:noreply, state}
 
       {path, refs} ->
-        File.rm(path)
+        _ = File.rm(path)
         {:noreply, %{state | tracked: Map.delete(state.tracked, path), refs: refs}}
     end
   end
@@ -233,37 +239,36 @@ defmodule Atanor.Diagnostics do
     case File.open(path, [:read, :binary]) do
       {:ok, fd} ->
         try do
-          case :file.read(fd, 1) do
-            {:ok, <<0>>} ->
-              :idle
-
-            {:ok, <<1>>} ->
-              case :file.read(fd, 64 * 1024) do
-                {:ok, body} ->
-                  case decode(body) do
-                    {:ok, unit} -> {:busy, unit}
-                    :error -> {:error, :invalid_body}
-                  end
-
-                :eof ->
-                  {:error, :empty_body}
-
-                {:error, reason} ->
-                  {:error, reason}
-              end
-
-            {:ok, other} ->
-              {:error, {:invalid_busy_byte, other}}
-
-            :eof ->
-              {:error, :empty_file}
-
-            {:error, reason} ->
-              {:error, reason}
-          end
+          read_unit_fd(fd)
         after
           File.close(fd)
         end
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp read_unit_fd(fd) do
+    case :file.read(fd, 1) do
+      {:ok, <<0>>} -> :idle
+      {:ok, <<1>>} -> read_unit_body(fd)
+      {:ok, other} -> {:error, {:invalid_busy_byte, other}}
+      :eof -> {:error, :empty_file}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp read_unit_body(fd) do
+    case :file.read(fd, 64 * 1024) do
+      {:ok, body} ->
+        case decode(body) do
+          {:ok, unit} -> {:busy, unit}
+          :error -> {:error, :invalid_body}
+        end
+
+      :eof ->
+        {:error, :empty_body}
 
       {:error, reason} ->
         {:error, reason}
@@ -321,17 +326,18 @@ defmodule Atanor.Diagnostics do
   defp write_report(state, report) do
     body = Jason.encode!(report)
     path = Path.join(state.pending, report["id"] <> ".json")
-    File.write(path, body)
+    _ = File.write(path, body)
 
     # A report the store refuses stays in `pending`; `retry_pending/1` runs next and schedules the retry.
-    case put_report(state, report, body) do
-      :ok ->
-        File.rm(path)
+    _ =
+      case put_report(state, report, body) do
+        :ok ->
+          File.rm(path)
 
-      {:error, reason} ->
-        Logger.warning("atanor: could not store crash report #{report["id"]}: #{inspect(reason)}")
-        cap_pending(state)
-    end
+        {:error, reason} ->
+          Logger.warning("atanor: could not store crash report #{report["id"]}: #{inspect(reason)}")
+          cap_pending(state)
+      end
 
     :telemetry.execute([:atanor, :crash, :detected], %{count: 1}, %{
       instance: state.config.name,
@@ -360,7 +366,7 @@ defmodule Atanor.Diagnostics do
   end
 
   defp retry_pending(state) do
-    if state.retry, do: Process.cancel_timer(state.retry)
+    _ = if state.retry, do: Process.cancel_timer(state.retry)
     cap_pending(state)
 
     pending =
@@ -369,32 +375,30 @@ defmodule Atanor.Diagnostics do
         {:error, _} -> []
       end
 
-    failed =
-      Enum.reduce(pending, false, fn file, failed? ->
-        case File.read(file) do
-          {:ok, body} ->
-            case decode(body) do
-              {:ok, report} ->
-                case put_report(state, report, body) do
-                  :ok ->
-                    File.rm(file)
-                    failed?
-
-                  {:error, _} ->
-                    true
-                end
-
-              :error ->
-                File.rm(file)
-                failed?
-            end
-
-          {:error, _} ->
-            true
-        end
-      end)
+    failed = Enum.reduce(pending, false, fn file, failed? -> retry_file(state, file) or failed? end)
 
     if failed, do: schedule_retry(state, state.config.diagnostics.pending_retry_ms), else: state
+  end
+
+  defp retry_file(state, file) do
+    with {:ok, body} <- File.read(file),
+         {:ok, report} <- decode(body) do
+      case put_report(state, report, body) do
+        :ok ->
+          _ = File.rm(file)
+          false
+
+        {:error, _} ->
+          true
+      end
+    else
+      :error ->
+        _ = File.rm(file)
+        false
+
+      {:error, _} ->
+        true
+    end
   end
 
   # The pending copies stay under `max_bytes`: the oldest go first, so a store that stays down cannot fill the disk.
@@ -409,28 +413,28 @@ defmodule Atanor.Diagnostics do
     files = Enum.sort(files)
     excess = files |> Enum.map(&elem(&1, 2)) |> Enum.sum() |> Kernel.-(state.config.diagnostics.max_bytes)
 
-    files
-    |> Enum.reduce_while(excess, fn {_mtime, path, size}, excess ->
-      if excess > 0 do
-        File.rm(path)
-        {:cont, excess - size}
-      else
-        {:halt, excess}
-      end
-    end)
+    _ =
+      Enum.reduce_while(files, excess, fn {_mtime, path, size}, excess ->
+        if excess > 0 do
+          _ = File.rm(path)
+          {:cont, excess - size}
+        else
+          {:halt, excess}
+        end
+      end)
 
     :ok
   end
 
   defp schedule_retry(state, ms) do
-    if state.retry, do: Process.cancel_timer(state.retry)
+    _ = if state.retry, do: Process.cancel_timer(state.retry)
     %{state | retry: Process.send_after(self(), :retry, ms)}
   end
 
   # -- retention --------------------------------------------------------------
 
   defp schedule_cleanup(state) do
-    if state.cleanup, do: Process.cancel_timer(state.cleanup)
+    _ = if state.cleanup, do: Process.cancel_timer(state.cleanup)
     %{state | cleanup: Process.send_after(self(), :cleanup, state.config.diagnostics.cleanup_ms)}
   end
 
@@ -448,7 +452,7 @@ defmodule Atanor.Diagnostics do
             {:ok, report} <- [decode(body)],
             is_integer(report["detected_at_ms"]),
             report["detected_at_ms"] < cutoff do
-          Store.delete(store, key)
+          _ = Store.delete(store, key)
         end
 
         if next, do: cleanup_store(store, next, cutoff), else: :ok

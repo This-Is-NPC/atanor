@@ -27,13 +27,13 @@ defmodule Atanor.Jobs.Enqueue do
 
   @doc "Enqueues a job inside the transaction of a native worker."
   @spec enqueue(Tx.t(), Env.t(), Cell.address(), map) :: enqueue_result | {:error, term}
-  def enqueue(%Tx{} = tx, %Env{} = env, cell, spec) do
+  def enqueue(tx, %Env{} = env, cell, spec) do
     with :ok <- granted(env, cell), do: enqueue(tx, env.instance, Env.worker(env), cell, spec)
   end
 
   @doc "Enqueues a job inside a transaction, naming the worker directly."
   @spec enqueue(Tx.t(), atom, String.t(), Cell.address(), map) :: enqueue_result
-  def enqueue(%Tx{} = tx, instance, worker, cell, spec) do
+  def enqueue(tx, instance, worker, cell, spec) do
     tx |> enqueue_tx(instance, worker, cell, spec) |> elem(0)
   end
 
@@ -48,13 +48,13 @@ defmodule Atanor.Jobs.Enqueue do
 
   @doc "Registers a recurring job inside a native worker's transaction."
   @spec cron(Tx.t(), Env.t(), Cell.address(), map) :: enqueue_result | {:error, term}
-  def cron(%Tx{} = tx, %Env{} = env, cell, spec) do
+  def cron(tx, %Env{} = env, cell, spec) do
     with :ok <- granted(env, cell), do: cron(tx, env.instance, Env.worker(env), cell, spec)
   end
 
   @doc "Registers a recurring job inside a transaction, naming the worker directly."
   @spec cron(Tx.t(), atom, String.t(), Cell.address(), map) :: enqueue_result
-  def cron(%Tx{} = tx, instance, worker, cell, spec) do
+  def cron(tx, instance, worker, cell, spec) do
     config = Registry.config(instance)
     now = Alarms.now(config)
     spec = normalize_cron!(spec, config.jobs, now)
@@ -68,7 +68,7 @@ defmodule Atanor.Jobs.Enqueue do
 
       :ok ->
         insert_cron!(tx, id, worker, spec, now)
-        Wake.arm!(tx, instance, cell, spec.next_at_ms)
+        _ = Wake.arm!(tx, instance, cell, spec.next_at_ms)
         {:ok, id}
     end
   end

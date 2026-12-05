@@ -125,7 +125,7 @@ defmodule Atanor.Takeover do
 
         case Alambique.take_over(config.alambique, id, {:atanor_node_down, node, reason}, opts) do
           {:ok, served_by} ->
-            release_claims(config, id, node, epoch + 1)
+            _ = release_claims(config, id, node, epoch + 1)
             {:ok, served_by}
 
           {:error, {:epoch_changed, _}} ->

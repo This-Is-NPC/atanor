@@ -123,6 +123,7 @@ defmodule Atanor.Memory do
   defp clamp(value, low, high), do: value |> max(low) |> min(high)
 
   @doc "`{bytes | nil, source}`: the node's memory limit, `nil` when it has none."
+  @spec limit(map) :: {pos_integer | nil, :limit_bytes | :cgroup}
   def limit(%{limit_bytes: bytes}) when is_integer(bytes), do: {bytes, :limit_bytes}
   def limit(%{cgroup_path: path}), do: {cgroup_limit(path), :cgroup}
 

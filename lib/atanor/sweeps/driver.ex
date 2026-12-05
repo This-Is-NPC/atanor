@@ -5,9 +5,10 @@ defmodule Atanor.Sweeps.Driver do
 
   use GenServer
 
-  alias Atanor.Sweeps
   alias Atanor.Diagnostics.Breadcrumb
+  alias Atanor.Sweeps
 
+  @spec child_spec({atom, String.t()}) :: Supervisor.child_spec()
   def child_spec({instance, id}) do
     %{
       id: {__MODULE__, id},
@@ -16,6 +17,7 @@ defmodule Atanor.Sweeps.Driver do
     }
   end
 
+  @spec start_link({atom, String.t()}) :: GenServer.on_start()
   def start_link({instance, id}), do: GenServer.start_link(__MODULE__, {instance, id})
 
   @impl true

@@ -3,6 +3,7 @@ if Code.ensure_loaded?(Phoenix.LiveDashboard) do
     @moduledoc false
     use Atanor.Dashboard.Page, title: "Routes"
 
+    @spec load(Phoenix.LiveView.Socket.t()) :: Phoenix.LiveView.Socket.t()
     def load(socket) do
       socket = assign(socket, error: nil, http: [], tcp: [])
 
@@ -12,6 +13,7 @@ if Code.ensure_loaded?(Phoenix.LiveDashboard) do
       end
     end
 
+    @spec render(map()) :: Phoenix.LiveView.Rendered.t()
     def render(assigns) do
       ~H"""
       <.error error={@error} />

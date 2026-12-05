@@ -60,7 +60,7 @@ defmodule Atanor.Jobs do
   @doc false
   # Makes the jobs this node claimed in the cell `id` claimable at once, when the node hands the cell back
   # (design §15.12).
-  @spec release_own(atom, String.t()) :: {:ok, non_neg_integer} | {:error, term}
+  @spec release_own(atom, String.t()) :: {:ok, non_neg_integer} | :stale | {:error, term}
   def release_own(instance, id), do: Reconcile.release_own(instance, id)
 
   @doc "The runner's slot counts on this node."

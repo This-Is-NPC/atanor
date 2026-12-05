@@ -14,6 +14,7 @@ defmodule Atanor.Alarms.Scheduler do
 
   @scope Atanor.PG
 
+  @spec child_spec(map) :: Supervisor.child_spec()
   def child_spec(config) do
     %{id: __MODULE__, start: {GenServer, :start_link, [__MODULE__, config, [name: Module.concat(config.name, Alarms)]]}}
   end
@@ -34,9 +35,10 @@ defmodule Atanor.Alarms.Scheduler do
   @impl true
   def handle_info(:tick, config) do
     # A node that hands its cells off fires nothing, and its shards go to the others.
-    if Atanor.Registry.state(config.name) in [:draining, :stopping],
-      do: :pg.leave(@scope, Alarms.group(config.prefix), self()),
-      else: scan(config)
+    _ =
+      if Atanor.Registry.state(config.name) in [:draining, :stopping],
+        do: :pg.leave(@scope, Alarms.group(config.prefix), self()),
+        else: scan(config)
 
     Process.send_after(self(), :tick, config.alarms.tick_ms)
     {:noreply, config}

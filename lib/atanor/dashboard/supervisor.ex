@@ -7,6 +7,7 @@ if Code.ensure_loaded?(Phoenix.LiveDashboard) do
 
     alias Atanor.Dashboard.{Endpoint, Poller}
 
+    @spec start_link(Atanor.Config.t()) :: Supervisor.on_start()
     def start_link(config), do: Supervisor.start_link(__MODULE__, config)
 
     @impl true
@@ -37,6 +38,7 @@ if Code.ensure_loaded?(Phoenix.LiveDashboard) do
     end
 
     @doc false
+    @spec start_endpoint(keyword()) :: Supervisor.on_start()
     def start_endpoint(options) do
       Endpoint.start_link([secret_key_base: Base.encode64(:crypto.strong_rand_bytes(48))] ++ options)
     end
@@ -45,6 +47,7 @@ if Code.ensure_loaded?(Phoenix.LiveDashboard) do
   defmodule Atanor.Dashboard.Errors do
     @moduledoc false
 
+    @spec render(String.t(), map()) :: String.t()
     def render(template, _assigns), do: Phoenix.Controller.status_message_from_template(template)
   end
 end

@@ -23,6 +23,7 @@ defmodule Atanor.Detector do
 
   @type state :: :alive | :suspect | :link_broken | :down
 
+  @spec child_spec(Atanor.Config.t()) :: Supervisor.child_spec()
   def child_spec(config) do
     %{id: __MODULE__, start: {GenServer, :start_link, [__MODULE__, config, [name: server(config.name)]]}}
   end
@@ -33,6 +34,7 @@ defmodule Atanor.Detector do
   Child spec of the detector's task supervisor. It starts before the detector, which runs tasks from its
   first tick; they use no instance table, so it may stop after it (`Atanor.Tasks` does stop before it).
   """
+  @spec tasks_spec(atom) :: Supervisor.child_spec()
   def tasks_spec(name), do: Supervisor.child_spec({Task.Supervisor, name: tasks(name)}, id: :detector_tasks)
 
   defp tasks(name), do: Module.concat(name, DetectorTasks)
@@ -105,9 +107,9 @@ defmodule Atanor.Detector do
   def init(config) do
     Process.flag(:trap_exit, true)
     d = config.detector
-    :ets.new(server(config.name), [:named_table, :protected, :set, read_concurrency: true])
+    _ = :ets.new(server(config.name), [:named_table, :protected, :set, read_concurrency: true])
     :ok = :pg.join(@scope, group(config.prefix), self())
-    :net_kernel.monitor_nodes(true, [:nodedown_reason])
+    _ = :net_kernel.monitor_nodes(true, [:nodedown_reason])
     send(self(), :tick)
 
     {:ok,
@@ -138,7 +140,7 @@ defmodule Atanor.Detector do
 
   def handle_call({:gone, node}, _from, state) do
     if is_map_key(state.peers, node) do
-      tell(state, state.peers |> Map.keys() |> List.delete(node), {:gone, node})
+      _ = tell(state, state.peers |> Map.keys() |> List.delete(node), {:gone, node})
       {:reply, :ok, down(state, node, :platform_hint)}
     else
       {:reply, {:error, :unknown_node}, state}
@@ -175,7 +177,7 @@ defmodule Atanor.Detector do
   end
 
   defp handle({:probe, ref, target, from}, state) do
-    ping_later(state, {state.server, from}, ref, target)
+    _ = ping_later(state, {state.server, from}, ref, target)
     state
   end
 
@@ -235,9 +237,10 @@ defmodule Atanor.Detector do
     heard = Enum.count(known, &(&1.state == :alive and &1.phi < state.d.phi_threshold))
     majority = (heard + 1) * 2 > length(known) + 1
 
-    cond do
-      majority == state.majority -> state
-      true -> %{state | majority: majority, majority_since: now()}
+    if majority == state.majority do
+      state
+    else
+      %{state | majority: majority, majority_since: now()}
     end
   end
 
@@ -282,22 +285,19 @@ defmodule Atanor.Detector do
   defp reconnect(state) do
     connected = Node.list()
     at = now()
-
-    peers =
-      Map.new(state.peers, fn {node, peer} ->
-        busy? = peer.reconnect != nil and Process.alive?(peer.reconnect)
-
-        if node in connected or busy? or recent?(peer.reconnect_at, at, state.d.reconnect_ms) do
-          {node, peer}
-        else
-          {:ok, pid} =
-            Task.Supervisor.start_child(tasks(state.name), fn -> :net_kernel.connect_node(node) end)
-
-          {node, %{peer | reconnect: pid, reconnect_at: at}}
-        end
-      end)
-
+    peers = Map.new(state.peers, &maybe_reconnect(&1, connected, at, state))
     %{state | peers: peers}
+  end
+
+  defp maybe_reconnect({node, peer}, connected, at, state) do
+    busy? = peer.reconnect != nil and Process.alive?(peer.reconnect)
+
+    if node in connected or busy? or recent?(peer.reconnect_at, at, state.d.reconnect_ms) do
+      {node, peer}
+    else
+      {:ok, pid} = Task.Supervisor.start_child(tasks(state.name), fn -> :net_kernel.connect_node(node) end)
+      {node, %{peer | reconnect: pid, reconnect_at: at}}
+    end
   end
 
   # Bytes arriving on the distribution connection of an alive peer show that it is up even when
@@ -433,8 +433,8 @@ defmodule Atanor.Detector do
     ref = make_ref()
     witnesses = for {n, %{state: :alive}} <- state.peers, n != node, do: n
     witnesses = Enum.take_random(witnesses, state.d.indirect_k)
-    ping_later(state, {state.server, node()}, ref, node)
-    tell(state, witnesses, {:probe, ref, node, node()})
+    _ = ping_later(state, {state.server, node()}, ref, node)
+    _ = tell(state, witnesses, {:probe, ref, node, node()})
     Process.send_after(self(), {:round_timeout, ref}, state.d.indirect_round_timeout_ms)
 
     round = %{ref: ref, pending: MapSet.new([node() | witnesses])}

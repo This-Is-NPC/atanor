@@ -1,11 +1,11 @@
 defmodule Atanor.Drain do
   @moduledoc false
   # Hands the node's cells off (design §8.11). `run/2` drains on demand (`Atanor.drain/2`, the admin API,
-  # the CLI and SIGTERM through `Atanor.Signal`) and the stop of the instance runs the same `perform/2`: the node reports `draining`, the
-  # running jobs finish, Alambique leaves the membership, refuses new wakes and hibernates the awake cells,
-  # releasing each lease. On demand the listeners keep serving the cells the node still holds; at a stop
-  # the supervisor has closed them (it stops its children in reverse start order), the detector tells the
-  # peers that the node leaves after this child, and Alambique stops after it.
+  # the CLI and SIGTERM through `Atanor.Signal`) and the stop of the instance runs the same `perform/2`:
+  # the node reports `draining`, the running jobs finish, Alambique leaves the membership, refuses new wakes
+  # and hibernates the awake cells, releasing each lease. On demand the listeners keep serving the cells the
+  # node still holds; at a stop the supervisor has closed them (it stops its children in reverse start order),
+  # the detector tells the peers that the node leaves after this child, and Alambique stops after it.
   use GenServer
 
   require Logger
@@ -15,6 +15,7 @@ defmodule Atanor.Drain do
   # The whole drain ends at `stop.shutdown_ms`; the supervisor waits a little more, so the end is reported.
   @report_ms 5_000
 
+  @spec child_spec(Atanor.Config.t()) :: Supervisor.child_spec()
   def child_spec(config) do
     %{
       id: __MODULE__,
@@ -23,6 +24,7 @@ defmodule Atanor.Drain do
     }
   end
 
+  @spec name(atom()) :: atom()
   def name(instance), do: Module.concat(instance, Drain)
 
   @doc """
@@ -110,6 +112,7 @@ defmodule Atanor.Drain do
 
   @doc false
   # The drain itself, once, whoever asks. Returns `%{hibernated: n, errors: [{cell, reason}], duration_ms: ms}`.
+  @spec perform(Atanor.Config.t(), atom()) :: map()
   def perform(config, trigger) do
     started = System.monotonic_time()
     instance = config.name
@@ -152,9 +155,10 @@ defmodule Atanor.Drain do
       Task.async(fn ->
         Jobs.Drain.run(config)
 
-        with {:busy, running} <- Jobs.Drain.release(config) do
-          Logger.warning("atanor: #{running} jobs still run, so their claims stay until they expire")
-        end
+        _ =
+          with {:busy, running} <- Jobs.Drain.release(config) do
+            Logger.warning("atanor: #{running} jobs still run, so their claims stay until they expire")
+          end
 
         {:ok, summary} = Alambique.drain(config.alambique, options(config.stop))
         summary

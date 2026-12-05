@@ -41,16 +41,20 @@ defmodule Atanor.Alarms do
   @at_width 15
 
   @doc "The reserved worker name of the jobs wake-up row."
+  @spec jobs_worker() :: String.t()
   def jobs_worker, do: @jobs_worker
 
   @doc "The reserved wake-up row is not a worker alarm."
+  @spec jobs_worker?(term) :: boolean
   def jobs_worker?(@jobs_worker), do: true
   def jobs_worker?(_), do: false
 
   @doc false
+  @spec table() :: String.t()
   def table, do: @table
 
   @doc "The `:pg` group of the schedulers that share a prefix."
+  @spec group(String.t()) :: {module, String.t()}
   def group(prefix), do: {__MODULE__, prefix}
 
   @doc "Which of `members` (scheduler pids) scans `shard`: rendezvous hashing."
@@ -66,6 +70,7 @@ defmodule Atanor.Alarms do
   end
 
   @doc false
+  @spec set(Env.t(), Cell.address(), integer, binary) :: :ok | {:error, term}
   def set(%Env{instance: instance} = env, cell, at_ms, payload) do
     worker = Env.worker(env)
 
@@ -75,27 +80,35 @@ defmodule Atanor.Alarms do
          :ok <- put_index(store, config(instance), at_ms, worker, id),
          {:ok, previous} <-
            cleanup_on_error(store, config(instance), at_ms, worker, id, fn ->
-             Cell.transaction(instance, cell, fn tx ->
-               run!(
-                 tx,
-                 "CREATE TABLE IF NOT EXISTS #{@table} (worker TEXT PRIMARY KEY, at_ms INTEGER NOT NULL, payload BLOB NOT NULL, attempts INTEGER NOT NULL DEFAULT 0)"
-               )
-
-               previous = first(run!(tx, "SELECT at_ms FROM #{@table} WHERE worker = ?", [worker]))
-
-               run!(
-                 tx,
-                 "INSERT INTO #{@table} (worker, at_ms, payload, attempts) VALUES (?, ?, ?, 0) " <>
-                   "ON CONFLICT (worker) DO UPDATE SET at_ms = excluded.at_ms, payload = excluded.payload, attempts = 0",
-                 [worker, at_ms, {:blob, payload}]
-               )
-
-               previous
-             end)
+             Cell.transaction(instance, cell, &upsert_alarm_tx(&1, worker, at_ms, payload))
            end) do
-      if previous != nil and previous != at_ms, do: delete_previous_index(store, config(instance), previous, worker, id)
+      if previous != nil and previous != at_ms do
+        _ = delete_previous_index(store, config(instance), previous, worker, id)
+        :ok
+      end
+
       :ok
     end
+  end
+
+  defp upsert_alarm_tx(tx, worker, at_ms, payload) do
+    _ =
+      run!(
+        tx,
+        "CREATE TABLE IF NOT EXISTS #{@table} (worker TEXT PRIMARY KEY, at_ms INTEGER NOT NULL, payload BLOB NOT NULL, attempts INTEGER NOT NULL DEFAULT 0)"
+      )
+
+    previous = first(run!(tx, "SELECT at_ms FROM #{@table} WHERE worker = ?", [worker]))
+
+    _ =
+      run!(
+        tx,
+        "INSERT INTO #{@table} (worker, at_ms, payload, attempts) VALUES (?, ?, ?, 0) " <>
+          "ON CONFLICT (worker) DO UPDATE SET at_ms = excluded.at_ms, payload = excluded.payload, attempts = 0",
+        [worker, at_ms, {:blob, payload}]
+      )
+
+    previous
   end
 
   # The entry is written before the row (see `expire/3`). When the cell refuses the address for good the row
@@ -103,7 +116,7 @@ defmodule Atanor.Alarms do
   defp cleanup_on_error(store, config, at_ms, worker, id, fun) do
     case fun.() do
       {:error, reason} = error ->
-        if permanent?(reason), do: delete_index(store, config, at_ms, worker, id)
+        _ = if permanent?(reason), do: delete_index(store, config, at_ms, worker, id)
         error
 
       ok ->
@@ -116,19 +129,25 @@ defmodule Atanor.Alarms do
   defp permanent?(_), do: false
 
   @doc false
+  @spec cancel(Env.t(), Cell.address()) :: :ok | {:error, term}
   def cancel(%Env{instance: instance} = env, cell) do
     worker = Env.worker(env)
 
     with {:ok, id} <- Cell.id(cell),
-         {:ok, previous} <-
-           Cell.transaction(instance, cell, fn tx ->
-             case Tx.execute(tx, "DELETE FROM #{@table} WHERE worker = ? RETURNING at_ms", [worker]) do
-               {:ok, result} -> first(result)
-               {:error, reason} -> if no_table?(reason), do: nil, else: Tx.rollback(tx, reason)
-             end
-           end) do
-      if previous != nil, do: delete_previous_index(Store.handle(instance), config(instance), previous, worker, id)
+         {:ok, previous} <- Cell.transaction(instance, cell, &delete_alarm_tx(&1, worker)) do
+      if previous != nil do
+        _ = delete_previous_index(Store.handle(instance), config(instance), previous, worker, id)
+        :ok
+      end
+
       :ok
+    end
+  end
+
+  defp delete_alarm_tx(tx, worker) do
+    case Tx.execute(tx, "DELETE FROM #{@table} WHERE worker = ? RETURNING at_ms", [worker]) do
+      {:ok, result} -> first(result)
+      {:error, reason} -> if no_table?(reason), do: nil, else: Tx.rollback(tx, reason)
     end
   end
 
@@ -141,7 +160,17 @@ defmodule Atanor.Alarms do
   def run(instance, owns?) do
     config = Registry.config(instance)
     now = now_ms(config)
-    page(instance, config, Store.handle(instance), minute(now), now, owns?, nil, 0)
+
+    scan = %{
+      instance: instance,
+      config: config,
+      store: Store.handle(instance),
+      minute: minute(now),
+      now: now,
+      owns?: owns?
+    }
+
+    page(scan, nil, 0, "alarms/")
   end
 
   @doc false
@@ -218,38 +247,23 @@ defmodule Atanor.Alarms do
   # Lists the index oldest first and fires the due entries. A key of the current minute that is not due ends
   # the scan, because the keys of a minute are in time order. A key of the old layout (shard before time)
   # that follows is listed on its own, for one release (design §7.4).
-  defp page(instance, config, store, minute, now, owns?, after_key, fired, prefix \\ "alarms/") do
-    page_size = config.alarms.page_size
+  defp page(scan, after_key, fired, prefix) do
+    page_size = scan.config.alarms.page_size
 
-    case Store.list(store, prefix, after_key, page_size) do
+    case Store.list(scan.store, prefix, after_key, page_size) do
       {:ok, [], _} ->
         fired
 
       {:ok, keys, _} ->
-        eligible = Enum.take_while(keys, &(minute_of(&1) <= minute))
-        fired = fired + fire_all(instance, config, store, eligible, now, owns?)
+        eligible = Enum.take_while(keys, &(minute_of(&1) <= scan.minute))
+        fired = fired + fire_all(scan.instance, scan.config, scan.store, eligible, scan.now, scan.owns?)
         last = List.last(keys)
-        next = if length(keys) == page_size, do: next_page(last, prefix, minute, now)
+        next = if length(keys) == page_size, do: next_page(last, prefix, scan.minute, scan.now)
 
         case next do
-          nil ->
-            fired
-
-          :legacy ->
-            page(
-              instance,
-              config,
-              store,
-              minute,
-              now,
-              owns?,
-              "alarms/#{pad(minute)}/0~",
-              fired,
-              "alarms/#{pad(minute)}/"
-            )
-
-          :on ->
-            page(instance, config, store, minute, now, owns?, last, fired, prefix)
+          nil -> fired
+          :legacy -> page(scan, "alarms/#{pad(scan.minute)}/0~", fired, "alarms/#{pad(scan.minute)}/")
+          :on -> page(scan, last, fired, prefix)
         end
 
       {:error, reason} ->
@@ -296,29 +310,20 @@ defmodule Atanor.Alarms do
 
   # Returns :fired, :stale, :skipped, :failed or :lost (another scheduler won).
   defp fire(instance, config, store, entry) do
-    with {:ok, cell} <- Cell.parse(entry.id) do
-      if jobs_worker?(entry.worker) do
-        fire_jobs(instance, config, store, cell, entry)
-      else
-        fire_worker(instance, config, store, cell, entry)
-      end
-    else
-      _ -> :skipped
+    case Cell.parse(entry.id) do
+      {:ok, cell} ->
+        ctx = %{instance: instance, config: config, store: store, cell: cell, entry: entry}
+        if jobs_worker?(entry.worker), do: fire_jobs(ctx), else: fire_worker(ctx)
+
+      _ ->
+        :skipped
     end
   end
 
-  defp fire_worker(instance, config, store, cell, entry) do
+  defp fire_worker(%{instance: instance, config: config, store: store, cell: cell, entry: entry} = ctx) do
     with {:ok, deployment} <- Registry.deployment(instance, entry.worker),
          {:ok, row} <- read(instance, cell, entry.worker) do
-      case row do
-        [at_ms, _payload, attempts] when at_ms == entry.at_ms ->
-          claim(instance, config, store, cell, entry, attempts + 1, fn claimed, payload, attempt ->
-            handle(instance, config, store, deployment, cell, claimed, attempt, payload)
-          end)
-
-        _ ->
-          unmatched(instance, config, store, cell, entry)
-      end
+      dispatch_worker_row(ctx, deployment, row)
     else
       # An address that can never hold the alarm (an entry an earlier `set_alarm` left behind) expires.
       {:error, reason} -> if permanent?(reason), do: expire(store, config, entry), else: :skipped
@@ -326,19 +331,27 @@ defmodule Atanor.Alarms do
     end
   end
 
-  defp fire_jobs(instance, config, store, cell, entry) do
-    with {:ok, row} <- read(instance, cell, @jobs_worker) do
-      case row do
-        [at_ms, _payload, attempts] when at_ms == entry.at_ms ->
-          claim(instance, config, store, cell, entry, attempts + 1, fn claimed, _payload, _attempt ->
-            handle_jobs(instance, cell, claimed)
-          end)
+  defp dispatch_worker_row(%{entry: %{at_ms: at_ms}} = ctx, deployment, [at_ms, _payload, attempts]) do
+    claim(ctx, attempts + 1, fn claimed, payload, attempt ->
+      handle(ctx, deployment, claimed, attempt, payload)
+    end)
+  end
 
-        _ ->
-          unmatched(instance, config, store, cell, entry)
-      end
+  defp dispatch_worker_row(%{instance: instance, config: config, store: store, cell: cell, entry: entry}, _dep, _row),
+    do: unmatched(instance, config, store, cell, entry)
+
+  defp fire_jobs(%{instance: instance, cell: cell} = ctx) do
+    with {:ok, row} <- read(instance, cell, @jobs_worker) do
+      dispatch_jobs_row(ctx, row)
     end
   end
+
+  defp dispatch_jobs_row(%{instance: instance, cell: cell, entry: %{at_ms: at_ms}} = ctx, [at_ms, _payload, attempts]) do
+    claim(ctx, attempts + 1, fn claimed, _payload, _attempt -> handle_jobs(instance, cell, claimed) end)
+  end
+
+  defp dispatch_jobs_row(%{instance: instance, config: config, store: store, cell: cell, entry: entry}, _row),
+    do: unmatched(instance, config, store, cell, entry)
 
   # An entry is dropped only on a read that cannot be stale: a node that lost the cell can answer from its
   # old copy for a while after a takeover (design §8.12), and the entry may be the only one of the real row.
@@ -361,7 +374,7 @@ defmodule Atanor.Alarms do
         if is_integer(written) and now_ms(config) - written < config.alarms.timeout_ms do
           :skipped
         else
-          Store.delete(store, entry.key)
+          _ = Store.delete(store, entry.key)
           :stale
         end
 
@@ -373,36 +386,42 @@ defmodule Atanor.Alarms do
     end
   end
 
-  defp claim(instance, config, store, cell, entry, attempt, fun) do
+  defp claim(%{instance: instance, config: config, store: store, cell: cell, entry: entry}, attempt, fun) do
     lease = now_ms(config) + config.alarms.timeout_ms + backoff(attempt, config)
-    sql = "UPDATE #{@table} SET at_ms = ?, attempts = ? WHERE worker = ? AND at_ms = ? RETURNING payload"
     id = entry.id
 
     with :ok <- put_index(store, config, lease, entry.worker, id, entry.nonce),
          # Runs on the owner. A cell taken over before the old lease ended starts no handler yet
          # (design §8.13): the entry stays as it is and the next scan tries again.
          {:ok, claimed} <-
-           Cell.transaction(instance, cell, fn tx ->
-             if Atanor.Fence.held?(instance, id),
-               do: :held,
-               else: first(run!(tx, sql, [lease, attempt, entry.worker, entry.at_ms]))
-           end) do
-      case claimed do
-        :held ->
-          delete_index(store, config, lease, entry.worker, id, entry.nonce)
-          :skipped
-
-        nil ->
-          Store.delete(store, entry.key)
-          :lost
-
-        payload ->
-          Store.delete(store, entry.key)
-          fun.(%{entry | at_ms: lease}, payload, attempt)
-      end
+           Cell.transaction(instance, cell, &claim_tx(&1, instance, id, entry, lease, attempt)) do
+      finish_claim(claimed, %{config: config, store: store, entry: entry, lease: lease, attempt: attempt}, fun)
     else
       _ -> :skipped
     end
+  end
+
+  defp claim_tx(tx, instance, id, entry, lease, attempt) do
+    sql = "UPDATE #{@table} SET at_ms = ?, attempts = ? WHERE worker = ? AND at_ms = ? RETURNING payload"
+
+    if Atanor.Fence.held?(instance, id),
+      do: :held,
+      else: first(run!(tx, sql, [lease, attempt, entry.worker, entry.at_ms]))
+  end
+
+  defp finish_claim(:held, %{config: config, store: store, entry: entry, lease: lease}, _fun) do
+    _ = delete_index(store, config, lease, entry.worker, entry.id, entry.nonce)
+    :skipped
+  end
+
+  defp finish_claim(nil, %{store: store, entry: entry}, _fun) do
+    _ = Store.delete(store, entry.key)
+    :lost
+  end
+
+  defp finish_claim(payload, %{store: store, entry: entry, lease: lease, attempt: attempt}, fun) do
+    _ = Store.delete(store, entry.key)
+    fun.(%{entry | at_ms: lease}, payload, attempt)
   end
 
   defp handle_jobs(instance, cell, claimed) do
@@ -416,7 +435,7 @@ defmodule Atanor.Alarms do
     end
   end
 
-  defp handle(instance, config, store, deployment, cell, claimed, attempt, payload) do
+  defp handle(%{instance: instance, config: config, store: store, cell: cell}, deployment, claimed, attempt, payload) do
     started = System.monotonic_time()
     env = Env.new(instance, deployment)
 
@@ -430,7 +449,7 @@ defmodule Atanor.Alarms do
       {:error, reason} ->
         final? = attempt >= config.alarms.max_attempts
         retry_at = if final?, do: nil, else: now_ms(config) + backoff(attempt, config)
-        settle(instance, store, cell, claimed, attempt, retry_at)
+        _ = settle(instance, store, cell, claimed, attempt, retry_at)
         duration = System.monotonic_time() - started
         failed = Map.merge(meta(deployment, claimed, attempt), %{reason: reason, final: final?})
         :telemetry.execute([:atanor, :alarm, :failed], %{duration: duration}, failed)
@@ -445,7 +464,7 @@ defmodule Atanor.Alarms do
   # Deletes the claimed row (`retry_at` nil) or moves it to `retry_at`, only
   # while it is still the claimed one: a handler that set a new alarm wins.
   defp settle(instance, store, cell, claimed, attempt, retry_at) do
-    if retry_at, do: put_index(store, config(instance), retry_at, claimed.worker, claimed.id)
+    _ = if retry_at, do: put_index(store, config(instance), retry_at, claimed.worker, claimed.id)
 
     {sql, params} =
       if retry_at,
@@ -457,7 +476,7 @@ defmodule Atanor.Alarms do
            [claimed.worker, claimed.at_ms, attempt]}
 
     with {:ok, _} <- Cell.transaction(instance, cell, fn tx -> run!(tx, sql, params) end) do
-      delete_index(store, config(instance), claimed.at_ms, claimed.worker, claimed.id)
+      _ = delete_index(store, config(instance), claimed.at_ms, claimed.worker, claimed.id)
       :ok
     end
   end
@@ -484,11 +503,14 @@ defmodule Atanor.Alarms do
   end
 
   @doc false
+  @spec now(Atanor.Config.t()) :: integer
   def now(config), do: now_ms(config)
 
   # The body is the time of writing: a due entry whose row is missing may be
   # an alarm that is still being committed, and is only stale after a while.
   @doc false
+  @spec put_index(Store.t(), Atanor.Config.t(), integer, String.t(), String.t(), String.t() | nil) ::
+          :ok | {:error, term}
   def put_index(store, config, at_ms, worker, id, nonce \\ nil) do
     key = index_key(at_ms, worker, id, config.alarms.shards, nonce)
     with {:ok, _} <- Store.put(store, key, Integer.to_string(now_ms(config))), do: :ok
@@ -498,18 +520,23 @@ defmodule Atanor.Alarms do
 
   @doc false
   # An entry this node wrote, so in the current layout.
+  @spec delete_index(Store.t(), Atanor.Config.t(), integer, String.t(), String.t(), String.t() | nil) ::
+          :ok | {:error, term}
   def delete_index(store, config, at_ms, worker, id, nonce \\ nil),
     do: Store.delete(store, index_key(at_ms, worker, id, config.alarms.shards, nonce))
 
   @doc false
   # An entry that may predate the layout of 0.9.0: deletes both keys. Drop the old one in the next release.
+  @spec delete_previous_index(Store.t(), Atanor.Config.t(), integer, String.t(), String.t(), String.t() | nil) ::
+          :ok | {:error, term}
   def delete_previous_index(store, config, at_ms, worker, id, nonce \\ nil) do
-    delete_index(store, config, at_ms, worker, id, nonce)
+    _ = delete_index(store, config, at_ms, worker, id, nonce)
     Store.delete(store, legacy_key(at_ms, worker, id, config.alarms.shards, nonce))
   end
 
   # `alarms/<minute>/<at_ms>/<shard>/<worker>/<id>[/<nonce>]`: the time is padded, so a minute is in time order.
   @doc false
+  @spec index_key(integer, String.t(), String.t(), pos_integer, String.t() | nil) :: String.t()
   def index_key(at_ms, worker, id, shards \\ @default_shards, nonce \\ nil),
     do: key("alarms/#{pad(minute(at_ms))}/#{pad(at_ms, @at_width)}/#{shard(id, shards)}", worker, id, nonce)
 
@@ -536,6 +563,7 @@ defmodule Atanor.Alarms do
   defp minute(at_ms), do: div(at_ms, 60_000)
   defp pad(number, width \\ 10), do: number |> Integer.to_string() |> String.pad_leading(width, "0")
   @doc false
+  @spec shard(String.t(), pos_integer) :: non_neg_integer
   def shard(id, shards \\ @default_shards), do: :erlang.phash2(id, shards)
 
   defp first(%{rows: [[value] | _]}), do: value

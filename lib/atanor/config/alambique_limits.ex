@@ -131,7 +131,7 @@ defmodule Atanor.Config.AlambiqueLimits do
   @spec check_groups!(keyword) :: :ok
   def check_groups!(opts) do
     for {name, kinds} <- @alambique_limits do
-      check_group!(name, Keyword.get(opts, name, []), kinds)
+      _ = check_group!(name, Keyword.get(opts, name, []), kinds)
     end
 
     :ok
@@ -140,7 +140,7 @@ defmodule Atanor.Config.AlambiqueLimits do
   @doc false
   @spec check_feed_group!(keyword) :: :ok
   def check_feed_group!(feed) do
-    alambique_group!(:feed, Keyword.take(feed, Keyword.keys(@alambique_feed_limits)), @alambique_feed_limits)
+    _ = alambique_group!(:feed, Keyword.take(feed, Keyword.keys(@alambique_feed_limits)), @alambique_feed_limits)
     :ok
   end
 

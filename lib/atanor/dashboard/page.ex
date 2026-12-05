@@ -7,13 +7,13 @@ if Code.ensure_loaded?(Phoenix.LiveDashboard) do
 
     use Phoenix.Component
 
-    alias Atanor.Overview
     alias Phoenix.LiveDashboard.PageBuilder
 
     defmacro __using__(title: title) do
       quote do
         use Phoenix.LiveDashboard.PageBuilder
 
+        import Atanor.Dashboard.Data
         import Atanor.Dashboard.Page
 
         @impl true
@@ -27,13 +27,8 @@ if Code.ensure_loaded?(Phoenix.LiveDashboard) do
       end
     end
 
-    @doc "The instance the dashboard shows."
-    def instance, do: Atanor.Dashboard.Endpoint.config(:atanor_instance)
-
-    @doc "Calls an `Atanor.Overview` function on the node selected in the dashboard."
-    def on_node(socket, fun, args \\ []), do: Overview.call_node(instance(), socket.assigns.page.node, fun, args)
-
     @doc "The key after which the page starts (`?after=`), or `nil` for the first."
+    @spec cursor(Phoenix.LiveView.Socket.t()) :: String.t() | nil
     def cursor(socket) do
       case socket.assigns.page.params["after"] do
         "" -> nil
@@ -41,17 +36,8 @@ if Code.ensure_loaded?(Phoenix.LiveDashboard) do
       end
     end
 
-    @doc "Rows per page: `?limit=` from 1 to the dashboard's `:max_page_size` (500), `:page_size` (50) by default."
-    def limit(socket) do
-      dashboard = Atanor.Registry.config(instance()).dashboard
-
-      case Integer.parse(socket.assigns.page.params["limit"] || "") do
-        {n, ""} when n in 1..dashboard.max_page_size//1 -> n
-        _ -> dashboard.page_size
-      end
-    end
-
     @doc "Shows the reason a node could not be asked."
+    @spec unreachable(Phoenix.LiveView.Socket.t(), term()) :: Phoenix.LiveView.Socket.t()
     def unreachable(socket, reason),
       do: assign(socket, error: "#{socket.assigns.page.node} did not answer: #{inspect(reason)}")
 
@@ -64,6 +50,7 @@ if Code.ensure_loaded?(Phoenix.LiveDashboard) do
     end
 
     @doc "A table in the style of the dashboard's own."
+    @spec data_table(map()) :: Phoenix.LiveView.Rendered.t()
     def data_table(assigns) do
       ~H"""
       <div class="tabular">
@@ -99,6 +86,7 @@ if Code.ensure_loaded?(Phoenix.LiveDashboard) do
     attr :next, :string, default: nil
 
     @doc "Links to the first page and to the one after the current."
+    @spec pager(map()) :: Phoenix.LiveView.Rendered.t()
     def pager(assigns) do
       ~H"""
       <div class="mb-4">
@@ -114,6 +102,7 @@ if Code.ensure_loaded?(Phoenix.LiveDashboard) do
 
     attr :error, :string, default: nil
 
+    @spec error(map()) :: Phoenix.LiveView.Rendered.t()
     def error(assigns) do
       ~H"""
       <div :if={@error} class="alert alert-warning">{@error}</div>
@@ -121,10 +110,12 @@ if Code.ensure_loaded?(Phoenix.LiveDashboard) do
     end
 
     @doc "The first 12 characters of a package id."
+    @spec short(String.t() | nil) :: String.t()
     def short(nil), do: "-"
     def short(id), do: String.slice(id, 0, 12)
 
     @doc "A UTC time in milliseconds as `2026-10-27 12:00:00`."
+    @spec time(integer()) :: String.t()
     def time(ms) when is_integer(ms),
       do: ms |> DateTime.from_unix!(:millisecond) |> Calendar.strftime("%Y-%m-%d %H:%M:%S")
   end

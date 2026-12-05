@@ -418,12 +418,12 @@ defmodule AtanorTestkit.Cluster do
 
   def handle_call({:kill_process, name}, _from, state) do
     %{os_pid: os_pid} = state.peers[name]
-    signal(os_pid, "KILL")
+    _ = signal(os_pid, "KILL")
     {:reply, :ok, put_in(state.peers[name].peer, nil)}
   end
 
   def handle_call({:signal, name, signal}, _from, state) do
-    signal(state.peers[name].os_pid, signal)
+    _ = signal(state.peers[name].os_pid, signal)
     {:reply, :ok, state}
   end
 
@@ -485,10 +485,10 @@ defmodule AtanorTestkit.Cluster do
   def terminate(_reason, state) do
     for {_name, %{peer: peer, node: node, os_pid: os_pid}} <- state.peers, peer != nil do
       # A stopped process would never answer the stop.
-      signal(os_pid, "CONT")
+      _ = signal(os_pid, "CONT")
 
       try do
-        cover_flush(node)
+        _ = cover_flush(node)
         :peer.stop(peer)
       catch
         _, _ -> :ok
@@ -519,7 +519,7 @@ defmodule AtanorTestkit.Cluster do
         wait_boot: 30_000
       })
 
-    cover_start(node)
+    _ = cover_start(node)
     os_pid = :erpc.call(node, :os, :getpid, [])
     state = put_in(state.peers[name], %{peer: peer, node: node, os_pid: os_pid, port: nil, admin_port: nil})
 
@@ -672,9 +672,12 @@ defmodule AtanorTestkit.Cluster do
 
   defp ensure_distributed! do
     unless Node.alive?() do
-      System.cmd("epmd", ["-daemon"])
-      {:ok, _} = Node.start(:"atanor_test_#{System.pid()}@127.0.0.1", :longnames)
+      _ = System.cmd("epmd", ["-daemon"])
+      {:ok, _} = Node.start(:"atanor_test_#{System.pid()}@127.0.0.1", name_domain: :longnames)
+      :ok
     end
+
+    :ok
   end
 
   defmodule Boot do
@@ -691,11 +694,11 @@ defmodule AtanorTestkit.Cluster do
       if wasm, do: Application.put_env(:atanor, :wasm, wasm)
       {:ok, _} = Application.ensure_all_started(:atanor)
       # The console shows errors only; the ring keeps warnings and errors for a timeout report.
-      :logger.set_primary_config(:level, :warning)
-      :logger.set_handler_config(:default, :level, :error)
-      ensure_ring()
-      :logger.add_handler(@ring, __MODULE__, %{level: :warning})
-      :telemetry.attach_many({__MODULE__, name}, events, &__MODULE__.relay/4, {collector, name})
+      _ = :logger.set_primary_config(:level, :warning)
+      _ = :logger.set_handler_config(:default, :level, :error)
+      _ = ensure_ring()
+      _ = :logger.add_handler(@ring, __MODULE__, %{level: :warning})
+      _ = :telemetry.attach_many({__MODULE__, name}, events, &__MODULE__.relay/4, {collector, name})
 
       parent = self()
 
@@ -761,7 +764,7 @@ defmodule AtanorTestkit.Cluster do
     @doc false
     # The processes under the starter that are not idle, with their stacks, and the recent logs.
     def report(starter) do
-      ensure_ring()
+      _ = ensure_ring()
       {procs, _} = walk([starter], MapSet.new([starter]), 0, [])
       shown = procs |> Enum.reverse() |> Enum.take(@max_procs)
       logs = for {_, line} <- :ets.tab2list(@ring), do: "  " <> line

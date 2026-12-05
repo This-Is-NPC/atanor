@@ -124,9 +124,11 @@ defmodule Atanor.Wasm.Native do
   defp size(reply), do: :erlang.external_size(reply)
 
   @doc false
+  @spec host_reply_small(integer, term) :: :ok
   def host_reply_small(_id, _reply), do: :erlang.nif_error(:nif_not_loaded)
 
   @doc false
+  @spec host_reply_large(integer, term) :: :ok
   def host_reply_large(_id, _reply), do: :erlang.nif_error(:nif_not_loaded)
 
   @doc "Counters and gauges of the native library."

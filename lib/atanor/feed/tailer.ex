@@ -10,6 +10,7 @@ defmodule Atanor.Feed.Tailer do
 
   alias Atanor.Feed
 
+  @spec child_spec({atom, String.t() | nil}) :: Supervisor.child_spec()
   def child_spec({instance, position}) do
     %{
       id: {__MODULE__, instance},
@@ -18,11 +19,13 @@ defmodule Atanor.Feed.Tailer do
     }
   end
 
+  @spec start_link({atom, String.t() | nil}) :: GenServer.on_start()
   def start_link({instance, position}) do
     GenServer.start_link(__MODULE__, {instance, position}, name: name(instance))
   end
 
   @doc "The registered name of the instance's feed tailer."
+  @spec name(atom) :: atom
   def name(instance), do: Module.concat(instance, FeedTailer)
 
   @impl true
@@ -175,13 +178,21 @@ defmodule Atanor.Feed.Tailer do
     case Feed.read_records(state.instance, state.position, state.config.feed.page_size) do
       {:ok, records, next} ->
         rejected = Feed.report_rejected(state.instance, nil, records)
-        Feed.emit_read(state.instance, nil, :ok, length(records), Feed.kept_count(records), started, length(rejected))
+
+        Feed.emit_read(
+          state.instance,
+          nil,
+          :ok,
+          %{records: length(records), kept: Feed.kept_count(records), rejected: length(rejected)},
+          started
+        )
+
         state = warn_rejected(state, rejected)
 
         {:ok, fanout(%{state | position: next}, records, next), next != state.position}
 
       {:error, reason} ->
-        Feed.emit_read(state.instance, nil, {:error, reason}, 0, 0, started)
+        Feed.emit_read(state.instance, nil, {:error, reason}, %{records: 0, kept: 0, rejected: 0}, started)
         {:error, reason, state}
     end
   end

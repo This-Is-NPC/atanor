@@ -88,25 +88,32 @@ defmodule Atanor.Manifest do
   @spec parse(term) :: {:ok, t} | {:error, {:invalid_manifest, [String.t() | non_neg_integer], term}}
   def parse(map) when is_map(map) do
     with :ok <- keys(map, ~w(manifest_version name kind module component bindings callable_by routes limits), []),
-         {:ok, _} <- required(map, "manifest_version", [], &version/2),
-         {:ok, name} <- required(map, "name", [], &name/2),
-         {:ok, kind} <- required(map, "kind", [], &kind/2),
-         {:ok, module, component} <- code(map, kind),
+         {:ok, header} <- parse_header(map),
          {:ok, bindings} <- bindings(Map.get(map, "bindings", %{}), ["bindings"]),
-         {:ok, callable_by} <-
-           optional(map, "callable_by", [], [], &list(&1, &2, @name, "a list of worker names")),
-         {:ok, routes} <- optional(map, "routes", [], [], &routes/2),
-         {:ok, limits} <- optional(map, "limits", %{}, [], &limits/2) do
-      {:ok,
-       struct!(
-         __MODULE__,
-         [name: name, kind: kind, module: module, component: component] ++
-           bindings ++ [callable_by: callable_by, routes: routes, limits: limits]
-       )}
+         {:ok, extra} <- parse_extra(map) do
+      {:ok, struct!(__MODULE__, header ++ bindings ++ extra)}
     end
   end
 
   def parse(_), do: error([], :not_a_map)
+
+  defp parse_header(map) do
+    with {:ok, _} <- required(map, "manifest_version", [], &version/2),
+         {:ok, name} <- required(map, "name", [], &name/2),
+         {:ok, kind} <- required(map, "kind", [], &kind/2),
+         {:ok, module, component} <- code(map, kind) do
+      {:ok, [name: name, kind: kind, module: module, component: component]}
+    end
+  end
+
+  defp parse_extra(map) do
+    with {:ok, callable_by} <-
+           optional(map, "callable_by", [], [], &list(&1, &2, @name, "a list of worker names")),
+         {:ok, routes} <- optional(map, "routes", [], [], &routes/2),
+         {:ok, limits} <- optional(map, "limits", %{}, [], &limits/2) do
+      {:ok, [callable_by: callable_by, routes: routes, limits: limits]}
+    end
+  end
 
   @doc "Reads and validates a manifest file; returns the map, or a message that names the file."
   @spec read_file(Path.t()) :: {:ok, map} | {:error, String.t()}
@@ -135,18 +142,22 @@ defmodule Atanor.Manifest do
       "manifest_version" => @version,
       "name" => m.name,
       "kind" => Atom.to_string(m.kind),
-      "bindings" => %{
-        "cells" => Map.new(m.cells, fn {ns, migs} -> {ns, cell_map(migs, m.partitions[ns])} end),
-        "secrets" => m.secrets,
-        "http" => %{"allow" => Enum.map(m.http_allow, &allow_string/1)},
-        "workers" => m.workers,
-        "alarms" => m.alarms,
-        "sockets" => m.sockets,
-        "jobs" => m.jobs
-      },
+      "bindings" => bindings_to_map(m),
       "routes" => Enum.map(m.routes, &route_map/1),
       "limits" => Map.new(m.limits, fn {k, v} -> {Atom.to_string(k), v} end)
     })
+  end
+
+  defp bindings_to_map(%__MODULE__{} = m) do
+    %{
+      "cells" => Map.new(m.cells, fn {ns, migs} -> {ns, cell_map(migs, m.partitions[ns])} end),
+      "secrets" => m.secrets,
+      "http" => %{"allow" => Enum.map(m.http_allow, &allow_string/1)},
+      "workers" => m.workers,
+      "alarms" => m.alarms,
+      "sockets" => m.sockets,
+      "jobs" => m.jobs
+    }
   end
 
   @doc "The normalized manifest as JSON with sorted keys, the same for equal manifests."
@@ -247,28 +258,40 @@ defmodule Atanor.Manifest do
 
   defp bindings(map, path) when is_map(map) do
     with :ok <- keys(map, ~w(cells secrets http workers alarms sockets jobs), path),
-         {:ok, cells} <- optional(map, "cells", %{}, path, &cells/2),
-         {:ok, secrets} <- optional(map, "secrets", [], path, &list(&1, &2, @secret, "a list of names like API_TOKEN")),
-         {:ok, allow} <- optional(map, "http", [], path, &http/2),
-         {:ok, workers} <- optional(map, "workers", [], path, &list(&1, &2, @name, "a list of worker names")),
-         {:ok, alarms} <- optional(map, "alarms", false, path, &boolean/2),
-         {:ok, sockets} <- optional(map, "sockets", false, path, &boolean/2),
-         {:ok, jobs} <- optional(map, "jobs", false, path, &boolean/2) do
-      {:ok,
-       [
-         cells: Map.new(cells, fn {ns, {migrations, _}} -> {ns, migrations} end),
-         partitions: for({ns, {_, n}} <- cells, n, into: %{}, do: {ns, n}),
-         secrets: secrets,
-         http_allow: allow,
-         workers: workers,
-         alarms: alarms,
-         sockets: sockets,
-         jobs: jobs
-       ]}
+         {:ok, resources} <- resource_bindings(map, path),
+         {:ok, flags} <- flag_bindings(map, path) do
+      {:ok, resources ++ flags}
     end
   end
 
   defp bindings(_, path), do: expected(path, "an object")
+
+  defp resource_bindings(map, path) do
+    with {:ok, cell_opts} <- cell_bindings(map, path),
+         {:ok, secrets} <- optional(map, "secrets", [], path, &list(&1, &2, @secret, "a list of names like API_TOKEN")),
+         {:ok, allow} <- optional(map, "http", [], path, &http/2),
+         {:ok, workers} <- optional(map, "workers", [], path, &list(&1, &2, @name, "a list of worker names")) do
+      {:ok, cell_opts ++ [secrets: secrets, http_allow: allow, workers: workers]}
+    end
+  end
+
+  defp cell_bindings(map, path) do
+    with {:ok, cells} <- optional(map, "cells", %{}, path, &cells/2) do
+      {:ok,
+       [
+         cells: Map.new(cells, fn {ns, {migrations, _}} -> {ns, migrations} end),
+         partitions: for({ns, {_, n}} <- cells, n, into: %{}, do: {ns, n})
+       ]}
+    end
+  end
+
+  defp flag_bindings(map, path) do
+    with {:ok, alarms} <- optional(map, "alarms", false, path, &boolean/2),
+         {:ok, sockets} <- optional(map, "sockets", false, path, &boolean/2),
+         {:ok, jobs} <- optional(map, "jobs", false, path, &boolean/2) do
+      {:ok, [alarms: alarms, sockets: sockets, jobs: jobs]}
+    end
+  end
 
   defp boolean(value, _) when is_boolean(value), do: {:ok, value}
   defp boolean(_, path), do: expected(path, "true or false")
@@ -497,13 +520,14 @@ defmodule Atanor.Manifest do
 
   defp limits(%{} = map, path) do
     with :ok <- keys(map, Map.keys(@limits), path) do
-      Enum.reduce_while(map, {:ok, %{}}, fn {key, value}, {:ok, acc} ->
-        if is_integer(value) and value > 0,
-          do: {:cont, {:ok, Map.put(acc, Map.fetch!(@limits, key), value)}},
-          else: {:halt, expected(path ++ [key], "a positive integer")}
-      end)
+      Enum.reduce_while(map, {:ok, %{}}, &put_limit(&1, &2, path))
     end
   end
 
   defp limits(_, path), do: expected(path, "an object")
+
+  defp put_limit({key, value}, {:ok, acc}, _path) when is_integer(value) and value > 0,
+    do: {:cont, {:ok, Map.put(acc, Map.fetch!(@limits, key), value)}}
+
+  defp put_limit({key, _value}, _acc, path), do: {:halt, expected(path ++ [key], "a positive integer")}
 end

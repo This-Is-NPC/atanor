@@ -61,32 +61,33 @@ defmodule Atanor.Sweeps.Undo.Cell do
     end
   end
 
-  defp compare(config, id, position, {before_path, latest_path}) do
-    deadline = System.monotonic_time(:millisecond) + config.sweeps.undo_timeout_ms
-    clock = Alambique.Feed.ctx(config.alambique).clock
-
-    outcome =
-      try do
-        with {:ok, location} <- locate(config.alambique, id),
-             {:ok, _} <- restore(location, clock, id, before_path, {:txid, position.txid}, "before", deadline),
-             {:ok, latest} <- restore(location, clock, id, latest_path, :latest, "latest", deadline),
-             :ok <- not_behind(latest, position),
-             {:ok, before_state} <- describe(before_path, "before", deadline),
-             {:ok, current_state} <- describe(latest_path, "latest", deadline) do
-          {:ok, latest.txid, before_state, current_state}
-        end
-      after
-        File.rm(before_path)
-        File.rm(latest_path)
-      end
-
-    case outcome do
+  defp compare(config, id, position, files) do
+    case restore_and_describe(config, id, position, files) do
       {:ok, current_txid, before_state, current_state} ->
         fields = %{"restorable" => true, "error" => nil, "current_txid" => current_txid}
         entry(config, id, position, Map.merge(fields, diff(before_state, current_state)))
 
       {:error, error} ->
         entry(config, id, position, %{"restorable" => false, "error" => error})
+    end
+  end
+
+  defp restore_and_describe(config, id, position, {before_path, latest_path}) do
+    deadline = System.monotonic_time(:millisecond) + config.sweeps.undo_timeout_ms
+    clock = Alambique.Feed.ctx(config.alambique).clock
+
+    try do
+      with {:ok, location} <- locate(config.alambique, id),
+           {:ok, _} <- restore(location, clock, id, {before_path, {:txid, position.txid}, "before"}, deadline),
+           {:ok, latest} <- restore(location, clock, id, {latest_path, :latest, "latest"}, deadline),
+           :ok <- not_behind(latest, position),
+           {:ok, before_state} <- describe(before_path, "before", deadline),
+           {:ok, current_state} <- describe(latest_path, "latest", deadline) do
+        {:ok, latest.txid, before_state, current_state}
+      end
+    after
+      _ = File.rm(before_path)
+      _ = File.rm(latest_path)
     end
   end
 
@@ -128,7 +129,7 @@ defmodule Atanor.Sweeps.Undo.Cell do
     if found, do: {:ok, found}, else: {:error, error("locate", "cell is not in the schema index of any location")}
   end
 
-  defp restore(location, clock, id, path, target, stage, deadline) do
+  defp restore(location, clock, id, {path, target, stage}, deadline) do
     remaining = deadline - System.monotonic_time(:millisecond)
 
     if remaining <= 0 do
@@ -201,7 +202,7 @@ defmodule Atanor.Sweeps.Undo.Cell do
     quoted = Restore.quote_identifier(name)
 
     with {:ok, keys} <- key_columns(conn, quoted, deadline) do
-      pages(conn, quoted, keys, page, nil, {0, 0}, deadline)
+      pages(conn, {quoted, keys, page}, nil, {0, 0}, deadline)
     end
   end
 
@@ -225,7 +226,7 @@ defmodule Atanor.Sweeps.Undo.Cell do
     end
   end
 
-  defp pages(conn, quoted, keys, page, after_key, {count, sum}, deadline) do
+  defp pages(conn, {quoted, keys, page} = spec, after_key, {count, sum}, deadline) do
     list = Enum.join(keys, ", ")
     wanted = length(keys)
 
@@ -249,7 +250,7 @@ defmodule Atanor.Sweeps.Undo.Cell do
       if length(rows) < page do
         {:ok, {count, sum |> :binary.encode_unsigned() |> Base.encode16(case: :lower)}}
       else
-        pages(conn, quoted, keys, page, rows |> List.last() |> Enum.take(wanted), {count, sum}, deadline)
+        pages(conn, spec, rows |> List.last() |> Enum.take(wanted), {count, sum}, deadline)
       end
     end
   end

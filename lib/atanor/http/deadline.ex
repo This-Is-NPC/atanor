@@ -55,6 +55,7 @@ defmodule Atanor.HTTP.Deadline do
     # ThousandIsland's TCP transport with reads bounded by the armed deadline.
     @behaviour ThousandIsland.Transport
 
+    alias Atanor.HTTP.Deadline
     alias ThousandIsland.Transports.TCP
 
     @impl true
@@ -97,7 +98,7 @@ defmodule Atanor.HTTP.Deadline do
     defdelegate connection_information(socket), to: TCP
 
     @impl true
-    def recv(socket, length, timeout), do: TCP.recv(socket, length, Atanor.HTTP.Deadline.remaining(timeout))
+    def recv(socket, length, timeout), do: TCP.recv(socket, length, Deadline.remaining(timeout))
   end
 
   defmodule Handler do
@@ -115,6 +116,7 @@ defmodule Atanor.HTTP.Deadline do
     defdelegate handle_cast(msg, state), to: Bandit.DelegatingHandler
 
     # The guard leaves ThousandIsland's own fallback for socket messages reachable.
+    @spec handle_info(term(), term()) :: term()
     def handle_info(msg, state) when not (is_tuple(msg) and tuple_size(msg) == 3 and elem(msg, 0) in [:tcp, :ssl]),
       do: Bandit.DelegatingHandler.handle_info(msg, state)
 

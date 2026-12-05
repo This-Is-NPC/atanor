@@ -5,6 +5,7 @@ if Code.ensure_loaded?(Phoenix.LiveDashboard) do
 
     alias Atanor.Overview
 
+    @spec load(Phoenix.LiveView.Socket.t()) :: Phoenix.LiveView.Socket.t()
     def load(socket) do
       report = Overview.gather(instance(), :deployments)
 
@@ -26,6 +27,7 @@ if Code.ensure_loaded?(Phoenix.LiveDashboard) do
     defp state(%{head: head, serving: serving}) when head == serving, do: "serving"
     defp state(_), do: "applying"
 
+    @spec render(map()) :: Phoenix.LiveView.Rendered.t()
     def render(assigns) do
       ~H"""
       <.error error={@partial && "Some nodes did not answer within 5 seconds."} />

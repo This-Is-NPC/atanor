@@ -40,11 +40,11 @@ defmodule Atanor.Test.TLS do
           ])
 
         :ec ->
-          openssl(["ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", keyfile])
+          _ = openssl(["ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", keyfile])
           openssl(["req", "-x509", "-key", keyfile, "-out", certfile, "-days", "1", "-subj", "/CN=#{cn}"])
 
         :ed25519 ->
-          openssl(["genpkey", "-algorithm", "ed25519", "-out", keyfile])
+          _ = openssl(["genpkey", "-algorithm", "ed25519", "-out", keyfile])
           openssl(["req", "-x509", "-key", keyfile, "-out", certfile, "-days", "1", "-subj", "/CN=#{cn}"])
       end
 

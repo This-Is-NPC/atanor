@@ -6,6 +6,7 @@ defmodule Atanor.Dev.SeaweedFS do
   @secret_key "atanor-secret"
 
   @doc "The bucket that `mix atanor.dev` and the deploy tasks share by default."
+  @spec dev_bucket() :: String.t()
   def dev_bucket, do: "atanor-dev"
 
   @doc """

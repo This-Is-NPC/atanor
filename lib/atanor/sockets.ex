@@ -38,7 +38,7 @@ defmodule Atanor.Sockets do
   """
   @spec send_to(atom, Cell.address(), term) :: :ok
   def send_to(instance, cell, message) do
-    Channels.broadcast(instance, group(instance, cell), {:atanor_cell_message, message})
+    _ = Channels.broadcast(instance, group(instance, cell), {:atanor_cell_message, message})
     :ok
   end
 

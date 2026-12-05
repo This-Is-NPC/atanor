@@ -172,21 +172,19 @@ defmodule Atanor.Disk do
   @spec usage(Path.t()) :: {non_neg_integer, [%{id: String.t(), bytes: non_neg_integer}]}
   def usage(dir) do
     case File.ls(dir) do
-      {:ok, names} ->
-        Enum.reduce(names, {0, []}, fn name, {total, cells} ->
-          path = Path.join(dir, name)
+      {:ok, names} -> Enum.reduce(names, {0, []}, &accumulate_usage(dir, &1, &2))
+      {:error, _} -> {0, []}
+    end
+  end
 
-          if String.ends_with?(name, ".cell") do
-            bytes = tree_bytes(path)
-            cell = %{id: String.replace_suffix(name, ".cell", ""), bytes: bytes}
-            {total + bytes, [cell | cells]}
-          else
-            {total + tree_bytes(path), cells}
-          end
-        end)
+  defp accumulate_usage(dir, name, {total, cells}) do
+    bytes = tree_bytes(Path.join(dir, name))
 
-      {:error, _} ->
-        {0, []}
+    if String.ends_with?(name, ".cell") do
+      cell = %{id: String.replace_suffix(name, ".cell", ""), bytes: bytes}
+      {total + bytes, [cell | cells]}
+    else
+      {total + bytes, cells}
     end
   end
 
@@ -209,9 +207,11 @@ defmodule Atanor.Disk do
   ## Monitor
 
   @doc false
+  @spec child_spec(Atanor.Config.t()) :: Supervisor.child_spec()
   def child_spec(config), do: %{id: __MODULE__, start: {__MODULE__, :start_link, [config]}}
 
   @doc false
+  @spec start_link(Atanor.Config.t()) :: GenServer.on_start()
   def start_link(config), do: GenServer.start_link(__MODULE__, config)
 
   @doc "The last `{used_bytes, level}` the monitor of node `name` saw, `nil` before its first sample."
@@ -268,10 +268,17 @@ defmodule Atanor.Disk do
   # are Alambique's (`wal: [max_bytes:]`).
   defp reclaim(config, used, cells, model) do
     target = used - model.budget * (model.evict_fraction - Admission.hysteresis())
-    bytes = Map.new(cells, &{&1.id, &1.bytes})
+    chosen = pick_reclaim_candidates(config.alambique, Map.new(cells, &{&1.id, &1.bytes}), target)
+    hibernated = hibernate_candidates(config.alambique, chosen)
 
+    :telemetry.execute([:atanor, :disk, :reclaim], %{candidates: length(chosen), hibernated: hibernated}, %{
+      instance: config.name
+    })
+  end
+
+  defp pick_reclaim_candidates(alambique, bytes, target) do
     {chosen, _} =
-      config.alambique
+      alambique
       |> awake_cells()
       |> Enum.filter(&(&1.last_used != nil and Map.has_key?(bytes, &1.id)))
       |> Enum.sort_by(& &1.last_used)
@@ -280,25 +287,23 @@ defmodule Atanor.Disk do
         if freed >= target, do: {:halt, {chosen, freed}}, else: {:cont, {[cell | chosen], freed + bytes[cell.id]}}
       end)
 
-    alambique = config.alambique
+    chosen
+  end
 
-    hibernated =
-      chosen
-      |> Task.async_stream(&hibernate(alambique, &1.id),
-        max_concurrency: 8,
-        timeout: @reclaim_timeout_ms,
-        on_timeout: :kill_task,
-        ordered: false
-      )
-      |> Enum.count(&(&1 == {:ok, :ok}))
-
-    :telemetry.execute([:atanor, :disk, :reclaim], %{candidates: length(chosen), hibernated: hibernated}, %{
-      instance: config.name
-    })
+  defp hibernate_candidates(alambique, chosen) do
+    chosen
+    |> Task.async_stream(&hibernate(alambique, &1.id),
+      max_concurrency: 8,
+      timeout: @reclaim_timeout_ms,
+      on_timeout: :kill_task,
+      ordered: false
+    )
+    |> Enum.count(&(&1 == {:ok, :ok}))
   end
 
   @doc false
   # Every cell with a process on this node, a page at a time (a waking one has no `last_used` yet).
+  @spec awake_cells(atom) :: [map]
   def awake_cells(alambique) do
     Stream.unfold(:start, fn
       :done ->
@@ -314,6 +319,7 @@ defmodule Atanor.Disk do
 
   @doc false
   # Hibernates the cell unless a call is in flight (`:skipped`).
+  @spec hibernate(atom, String.t()) :: :ok | :skipped | {:error, term}
   def hibernate(alambique, id) do
     case Alambique.load(alambique, id) do
       {:ok, %{pending: 0}} -> Alambique.hibernate(alambique, id, timeout: @reclaim_timeout_ms)

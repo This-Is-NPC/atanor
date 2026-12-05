@@ -47,6 +47,7 @@ defmodule Atanor.Cell do
   a read that must not be stale: after a takeover the old owner can answer for a
   short time (design §8.12).
   """
+  @spec query(atom, address, String.t(), list, keyword) :: {:ok, map} | {:error, term}
   def query(instance, address, sql, params \\ [], opts \\ []),
     do:
       call(
@@ -57,6 +58,7 @@ defmodule Atanor.Cell do
       )
 
   @doc "Runs a write statement. See `Alambique.execute/5`."
+  @spec execute(atom, address, String.t(), list, keyword) :: {:ok, map} | {:error, term}
   def execute(instance, address, sql, params \\ [], opts \\ []),
     do:
       call(
@@ -67,6 +69,7 @@ defmodule Atanor.Cell do
       )
 
   @doc "Runs `fun` in one transaction. See `Alambique.transaction/4`."
+  @spec transaction(atom, address, (Alambique.Tx.t() -> term), keyword) :: {:ok, term} | {:error, term}
   def transaction(instance, address, fun, opts \\ []),
     do:
       call(
@@ -80,12 +83,14 @@ defmodule Atanor.Cell do
   Replaces the cell with its state at `target`. See `Alambique.rewind/4`. Design
   §15.10.
   """
+  @spec rewind(atom, address, term, keyword) :: :ok | {:ok, term} | {:error, term}
   def rewind(instance, address, target, opts \\ []),
     do: call(instance, address, :admin, &Alambique.rewind(&1, &2, target, opts))
 
   @doc """
   Where the cell's replicated chain ends. See `Alambique.position/3`.
   """
+  @spec position(atom, address, keyword) :: {:ok, term} | {:error, term}
   def position(instance, address, opts \\ []),
     do: call(instance, address, :admin, &Alambique.position(&1, &2, opts))
 
@@ -110,17 +115,22 @@ defmodule Atanor.Cell do
   @spec owner(atom, address) :: {:ok, node} | {:error, term}
   def owner(instance, address) do
     with {:ok, id} <- id(address) do
-      config = Registry.config(instance)
+      owner_for_id(instance, Registry.config(instance), id)
+    end
+  end
 
-      with :ok <- wake_gate(instance, config, id),
-           :ok <- patience() do
-        if HotCells.gated?(config), do: HotCells.hold(instance, id, config.hot_cells.move_timeout_ms)
+  defp owner_for_id(instance, config, id) do
+    with :ok <- wake_gate(instance, config, id),
+         :ok <- patience() do
+      if HotCells.gated?(config), do: HotCells.hold(instance, id, config.hot_cells.move_timeout_ms)
+      touch_owner(instance, config.alambique, id)
+    end
+  end
 
-        case within_deadline(config.alambique, id, :touch, [], &Alambique.touch(config.alambique, id, &1)) do
-          {:error, :timeout} -> if Admission.expired?(), do: queue_timeout(), else: {:error, :timeout}
-          result -> note_outcome(instance, result)
-        end
-      end
+  defp touch_owner(instance, alambique, id) do
+    case within_deadline(alambique, id, :touch, [], &Alambique.touch(alambique, id, &1)) do
+      {:error, :timeout} -> if Admission.expired?(), do: queue_timeout(), else: {:error, :timeout}
+      result -> note_outcome(instance, result)
     end
   end
 
@@ -144,6 +154,7 @@ defmodule Atanor.Cell do
   end
 
   @doc "Puts the cell to sleep. See `Alambique.hibernate/3`."
+  @spec hibernate(atom, address, keyword) :: :ok | {:error, term}
   def hibernate(instance, address, opts \\ []),
     do: call(instance, address, :admin, &Alambique.hibernate(&1, &2, opts))
 
@@ -168,18 +179,23 @@ defmodule Atanor.Cell do
   @unanswered {__MODULE__, :unanswered}
 
   defp call(instance, address, kind, fun) do
-    with {:ok, id} <- id(address), :ok <- granted(instance, address) do
-      config = Registry.config(instance)
-      # An admin call (hibernate, move, position) is how a node sheds cells: it is not gated.
-      with :ok <- if(kind == :admin, do: :ok, else: wake_gate(instance, config, id)),
-           :ok <- if(kind == :admin, do: :ok, else: handler_patience()) do
-        if HotCells.gated?(config) and kind != :admin, do: hot_cells(instance, config, id, kind)
-        Process.delete(@bounded)
-        Process.delete(@unsent)
-        instance |> run(id, fun, config.takeover.attempts, nil) |> timed_out(kind) |> wrote(kind)
-      end
+    with {:ok, id} <- id(address),
+         :ok <- granted(instance, address),
+         config = Registry.config(instance),
+         :ok <- maybe_wake_gate(instance, config, id, kind),
+         :ok <- maybe_patience(kind) do
+      if HotCells.gated?(config) and kind != :admin, do: hot_cells(instance, config, id, kind)
+      Process.delete(@bounded)
+      Process.delete(@unsent)
+      instance |> run(id, fun, config.takeover.attempts, nil) |> timed_out(kind) |> wrote(kind)
     end
   end
+
+  defp maybe_wake_gate(_instance, _config, _id, :admin), do: :ok
+  defp maybe_wake_gate(instance, config, id, _kind), do: wake_gate(instance, config, id)
+
+  defp maybe_patience(:admin), do: :ok
+  defp maybe_patience(_kind), do: handler_patience()
 
   # The request deadline (`Atanor.Admission`) bounds the wait of a cell call. A call that did not start is
   # refused with `queue_timeout`; a read that is still waiting when the deadline passes is refused the same way.
@@ -212,30 +228,31 @@ defmodule Atanor.Cell do
   # write is an unknown outcome.
   @spec within_deadline(atom, String.t(), :read | :write | :touch | :admin, keyword, (keyword -> term)) :: term
   def within_deadline(alambique, id, kind, opts, call) do
-    left = if kind == :admin or committed?(), do: :infinity, else: Admission.remaining()
+    case deadline_left(kind) do
+      :infinity -> call.(opts)
+      left -> within_bounded_deadline(alambique, id, kind, opts, call, left)
+    end
+  end
 
-    load = if left == :infinity, do: nil, else: Alambique.load(alambique, id)
+  defp deadline_left(:admin), do: :infinity
+  defp deadline_left(_kind), do: if(committed?(), do: :infinity, else: Admission.remaining())
 
-    cond do
-      left == :infinity ->
-        call.(opts)
+  defp within_bounded_deadline(alambique, id, kind, opts, call, left) do
+    Process.put(@bounded, true)
 
-      kind == :touch and load == :none ->
-        Process.put(@bounded, true)
+    case {kind, Alambique.load(alambique, id)} do
+      {:touch, :none} ->
         detached(max(left, 0), fn -> call.(opts) end)
 
-      kind != :touch and load == :none ->
-        Process.put(@bounded, true)
+      {_, :none} ->
         woken(detached(max(left, 0), fn -> Alambique.touch(alambique, id) end), call, opts)
 
       # A write sent to a cell that is still waking commits after the wake. The touch queues behind the wake,
       # so a write that waits for it past the deadline was not sent. An awake cell needs no touch.
-      kind == :write and match?({:ok, %{waking: true}}, load) ->
-        Process.put(@bounded, true)
+      {:write, {:ok, %{waking: true}}} ->
         woken(Alambique.touch(alambique, id, timeout: max(left, 1)), call, opts)
 
-      true ->
-        Process.put(@bounded, true)
+      _ ->
         bounded(call, opts, left)
     end
   end
@@ -308,9 +325,11 @@ defmodule Atanor.Cell do
 
   @doc false
   # Whether a cell write of the calling process answered `:outcome_unknown` since `clear_unknown/0`.
+  @spec unknown_outcome?() :: boolean
   def unknown_outcome?, do: Process.get(@unknown, false)
 
   @doc false
+  @spec clear_unknown() :: term
   def clear_unknown do
     Process.delete(@wrote)
     Process.delete(@unknown)
@@ -318,15 +337,18 @@ defmodule Atanor.Cell do
 
   @doc false
   # Records the availability reason of a failed cell call for `Atanor.Dispatch`.
+  @spec mark_unavailable(atom) :: term
   def mark_unavailable(reason) when is_atom(reason), do: Process.put(@unavailable, reason)
 
   @doc false
   # The availability reason of the last failed cell call since `clear_unavailable/0`.
+  @spec unavailable_reason() :: term
   def unavailable_reason, do: Process.get(@unavailable)
 
   @doc false
   # Whether a cell read of the calling process timed out since `clear_unavailable/0`. `Atanor.Jobs` counts it
   # as an error of the infrastructure, not of the handler, however the handler reports it.
+  @spec unanswered?() :: boolean
   def unanswered?, do: Process.get(@unanswered, false)
 
   @returned {__MODULE__, :returned}
@@ -358,9 +380,11 @@ defmodule Atanor.Cell do
 
   @doc false
   # The error terms of `recording/1` since `clear_unavailable/0`.
+  @spec returned_errors() :: [term]
   def returned_errors, do: Process.get(@returned, [])
 
   @doc false
+  @spec clear_unavailable() :: term
   def clear_unavailable do
     Process.delete(@returned)
     Process.delete(@unanswered)
@@ -370,6 +394,7 @@ defmodule Atanor.Cell do
 
   @doc false
   # Records an `:overloaded` refusal with the gate that made it (`Atanor.Unavailable.cause/1`), for the 503 body.
+  @spec mark_overload(atom) :: term
   def mark_overload(cause) when is_atom(cause) do
     Process.put(@cause, cause)
     Process.put(@unavailable, :overloaded)
@@ -377,6 +402,7 @@ defmodule Atanor.Cell do
 
   @doc false
   # The gate behind the last `:overloaded` since `clear_unavailable/0`, `nil` when unknown.
+  @spec overload_cause() :: atom | nil
   def overload_cause, do: Process.get(@cause)
 
   @handler {__MODULE__, :handler_deadline}
@@ -385,6 +411,7 @@ defmodule Atanor.Cell do
   # Marks the calling process as running a handler until `end_handler/1`, with the time it has left
   # (`:infinity` when it has no deadline of its own). A cell call from a handler waits for an owner that
   # leaves, like one that `Atanor.Dispatch` routes (design §8.11). Returns what `end_handler/1` restores.
+  @spec begin_handler(non_neg_integer | :infinity) :: integer | :infinity | nil
   def begin_handler(left_ms \\ :infinity) do
     previous = Process.get(@handler)
     deadline = if left_ms == :infinity, do: :infinity, else: System.monotonic_time(:millisecond) + left_ms
@@ -394,6 +421,7 @@ defmodule Atanor.Cell do
   end
 
   @doc false
+  @spec end_handler(integer | :infinity | nil) :: term
   def end_handler(nil), do: Process.delete(@handler)
   def end_handler(previous), do: Process.put(@handler, previous)
 
@@ -401,6 +429,7 @@ defmodule Atanor.Cell do
   # Whether an answer to a cell call says the call did not run because its owner is leaving or has stopped:
   # `:draining` (the router refused it) or `:stopped` (a stopped Alambique instance failed before it looked at
   # the call). `nil` for any other answer.
+  @spec refusal(term) :: :draining | :stopped | nil
   def refusal({:error, :draining}), do: :draining
   def refusal({:error, {:forward_failed, {:error, reason}}}), do: stopped(reason)
   def refusal(_), do: nil
@@ -420,16 +449,18 @@ defmodule Atanor.Cell do
   # leaves, as in `Atanor.Dispatch`.
   defp refused(instance, id, fun, until, result, kind) do
     if Process.get(@handler) != nil and (kind == :draining or Detector.any_left?(instance)) do
-      Dispatch.wait(instance, true, 2, until, fn attempts, until ->
-        if attempts <= 1 or past_deadline?() do
-          unrun(instance, result)
-        else
-          Process.sleep(Registry.config(instance).routing.retry_ms)
-          run(instance, id, fun, Registry.config(instance).takeover.attempts, until)
-        end
-      end)
+      Dispatch.wait(instance, true, 2, until, &retry_refused(instance, id, fun, result, &1, &2))
     else
       unrun(instance, result)
+    end
+  end
+
+  defp retry_refused(instance, id, fun, result, attempts, until) do
+    if attempts <= 1 or past_deadline?() do
+      unrun(instance, result)
+    else
+      Process.sleep(Registry.config(instance).routing.retry_ms)
+      run(instance, id, fun, Registry.config(instance).takeover.attempts, until)
     end
   end
 
@@ -446,35 +477,43 @@ defmodule Atanor.Cell do
 
   defp run(instance, id, fun, attempts, until) do
     alambique = Registry.config(instance).alambique
+    ctx = %{instance: instance, alambique: alambique, id: id, fun: fun, attempts: attempts, until: until}
+    handle_run_result(fun.(alambique, id), ctx)
+  end
 
-    case fun.(alambique, id) do
-      {:error, {:unavailable, owner, _}} ->
-        case Takeover.recover(instance, id, owner) do
-          {:ok, _} -> note_outcome(instance, fun.(alambique, id))
-          :stale -> note_outcome(instance, fun.(alambique, id))
-          :no_quorum -> unavailable(:no_quorum)
-          {:error, reason} -> unavailable(Unavailable.reason(reason) || :owner_unreachable)
-        end
+  defp handle_run_result({:error, {:unavailable, owner, _}}, %{
+         instance: instance,
+         alambique: alambique,
+         id: id,
+         fun: fun
+       }) do
+    case Takeover.recover(instance, id, owner) do
+      {:ok, _} -> note_outcome(instance, fun.(alambique, id))
+      :stale -> note_outcome(instance, fun.(alambique, id))
+      :no_quorum -> unavailable(:no_quorum)
+      {:error, reason} -> unavailable(Unavailable.reason(reason) || :owner_unreachable)
+    end
+  end
 
-      {:error, {:epoch_changed, _}} when attempts > 1 ->
-        run(instance, id, fun, attempts - 1, until)
+  defp handle_run_result({:error, {:epoch_changed, _}}, %{attempts: attempts} = ctx) when attempts > 1,
+    do: run(ctx.instance, ctx.id, ctx.fun, attempts - 1, ctx.until)
 
-      {:error, {:contended, _, _}} when attempts > 1 ->
-        run(instance, id, fun, attempts - 1, until)
+  defp handle_run_result({:error, {:contended, _, _}}, %{attempts: attempts} = ctx) when attempts > 1,
+    do: run(ctx.instance, ctx.id, ctx.fun, attempts - 1, ctx.until)
 
-      {:error, :outcome_unknown} = unknown ->
-        Process.put(@unknown, true)
-        unknown
+  defp handle_run_result({:error, :outcome_unknown} = unknown, _ctx) do
+    Process.put(@unknown, true)
+    unknown
+  end
 
-      other ->
-        case refusal(other) do
-          nil ->
-            note_outcome(instance, other)
-            other
+  defp handle_run_result(other, %{instance: instance, id: id, fun: fun, until: until}) do
+    case refusal(other) do
+      nil ->
+        note_outcome(instance, other)
+        other
 
-          kind ->
-            refused(instance, id, fun, until, other, kind)
-        end
+      kind ->
+        refused(instance, id, fun, until, other, kind)
     end
   end
 

@@ -8,6 +8,7 @@ defmodule Atanor.Supervisor do
 
   @data_dir_errors [:data_dir_in_use, :data_dir_case_insensitive, :data_dir_unusable]
 
+  @spec start_link(Config.t()) :: Supervisor.on_start()
   def start_link(%Config{} = config) do
     case Supervisor.start_link(__MODULE__, config, name: Module.concat(config.name, Supervisor)) do
       {:error, {:shutdown, {:failed_to_start_child, {Alambique, _}, reason}}}
@@ -86,6 +87,7 @@ defmodule Atanor.Supervisor do
            port: config.port,
            startup_log: false,
            http_2_options: [enabled: config.http.http_2],
+           websocket_options: [max_fragmented_message_size: config.websocket.max_frame_bytes],
            thousand_island_options:
              listener_options(config.http) ++
                [
@@ -100,6 +102,7 @@ defmodule Atanor.Supervisor do
   @doc false
   # Everything the node needs to serve runs: peers may choose it from here, then the listeners
   # open. Runs in the start of the child, so the next child starts after it and `:ignore` keeps no process.
+  @spec ready(Config.t()) :: :ignore
   def ready(config) do
     :ok = Alambique.join(config.alambique)
     Registry.ready(config.name)

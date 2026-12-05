@@ -102,42 +102,47 @@ defmodule Atanor.Egress do
   def redirect(%Response{status: status, headers: headers}, %Request{} = request)
       when status in [301, 302, 303, 307, 308] do
     with {_, location} <- List.keyfind(headers, "location", 0) do
-      uri = URI.merge(URI.parse("#{request.scheme}://#{request.host}:#{request.port}#{request.path}"), location)
-      keep? = status in [307, 308]
-
-      next = %Request{
-        request
-        | method: if(keep?, do: request.method, else: "GET"),
-          body: if(keep?, do: request.body, else: ""),
-          scheme: uri.scheme,
-          host: uri.host || "",
-          port: uri.port,
-          path: uri.path || "/",
-          query: uri.query || ""
-      }
-
-      cond do
-        request.scheme == "https" and next.scheme != "https" ->
-          {:error, :insecure_redirect}
-
-        origin(next) == origin(request) ->
-          {:ok, next}
-
-        true ->
-          {:ok,
-           %Request{
-             next
-             | headers: Enum.reject(next.headers, fn {name, _} -> String.downcase(name) in @credentials end)
-           }}
-      end
+      next = redirected_request(request, location, status in [307, 308])
+      finalize_redirect(request, next)
     end
   end
 
   def redirect(_, _), do: nil
 
+  defp redirected_request(%Request{} = request, location, keep?) do
+    uri = URI.merge(URI.parse("#{request.scheme}://#{request.host}:#{request.port}#{request.path}"), location)
+
+    %Request{
+      request
+      | method: if(keep?, do: request.method, else: "GET"),
+        body: if(keep?, do: request.body, else: ""),
+        scheme: uri.scheme,
+        host: uri.host || "",
+        port: uri.port,
+        path: uri.path || "/",
+        query: uri.query || ""
+    }
+  end
+
+  defp finalize_redirect(%Request{scheme: "https"}, %Request{scheme: scheme}) when scheme != "https",
+    do: {:error, :insecure_redirect}
+
+  defp finalize_redirect(request, next) do
+    if origin(next) == origin(request) do
+      {:ok, next}
+    else
+      {:ok,
+       %Request{
+         next
+         | headers: Enum.reject(next.headers, fn {name, _} -> String.downcase(name) in @credentials end)
+       }}
+    end
+  end
+
   @doc "Milliseconds left until `limits.deadline` (a monotonic time in milliseconds)."
-  @spec remaining(%{deadline: integer}) :: non_neg_integer
-  def remaining(%{deadline: deadline}), do: max(deadline - System.monotonic_time(:millisecond), 0)
+  @spec remaining(%{required(:deadline) => integer, optional(any) => any}) :: non_neg_integer
+  def remaining(%{deadline: deadline}) when is_integer(deadline),
+    do: max(deadline - System.monotonic_time(:millisecond), 0)
 
   @doc """
   Sends `request` to `address` (an IP address, or a host name) and reads the
@@ -205,7 +210,7 @@ defmodule Atanor.Egress do
         {:error, :response_too_large}
 
       {:data, ^ref, data} ->
-        parts(rest, conn, ref, %{response | body: [response.body | data]}, size + byte_size(data), limits)
+        parts(rest, conn, ref, %{response | body: [response.body, data]}, size + byte_size(data), limits)
 
       {:done, ^ref} ->
         {:ok, %Response{status: response.status, headers: response.headers, body: IO.iodata_to_binary(response.body)}}

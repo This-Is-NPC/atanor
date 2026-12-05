@@ -21,7 +21,7 @@ defmodule Atanor.Jobs.Reconcile do
   Makes the jobs this node claimed in the cell `id` claimable at once when the
   node hands the cell back.
   """
-  @spec release_own(atom, String.t()) :: {:ok, non_neg_integer} | {:error, term}
+  @spec release_own(atom, String.t()) :: {:ok, non_neg_integer} | :stale | {:error, term}
   def release_own(instance, id), do: release(instance, id, node(), nil, false)
 
   defp release(instance, id, node, epoch, claim?) do
@@ -50,7 +50,7 @@ defmodule Atanor.Jobs.Reconcile do
     })
 
     # Claim them now instead of at the next scan.
-    if ctx.claim?, do: Dispatch.internal(ctx.instance, ctx.cell, {:jobs, nil})
+    _ = if ctx.claim?, do: Dispatch.internal(ctx.instance, ctx.cell, {:jobs, nil})
     {:ok, count}
   end
 

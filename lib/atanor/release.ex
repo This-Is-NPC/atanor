@@ -59,28 +59,29 @@ defmodule Atanor.Release do
   defp nif_info(path) do
     case File.stat(path) do
       {:ok, %{size: size, mtime: mtime}} ->
-        key = {__MODULE__, :nif, path, size, mtime}
-
-        sha =
-          case :persistent_term.get(key, nil) do
-            nil ->
-              value =
-                case File.read(path) do
-                  {:ok, bytes} -> Base.encode16(:crypto.hash(:sha256, bytes), case: :lower)
-                  {:error, _} -> nil
-                end
-
-              :persistent_term.put(key, value)
-              value
-
-            value ->
-              value
-          end
-
-        %{path: path, sha256: sha}
+        %{path: path, sha256: cached_sha256({__MODULE__, :nif, path, size, mtime}, path)}
 
       {:error, _} ->
         %{path: path, sha256: nil}
+    end
+  end
+
+  defp cached_sha256(key, path) do
+    case :persistent_term.get(key, nil) do
+      nil ->
+        value = file_sha256(path)
+        :persistent_term.put(key, value)
+        value
+
+      value ->
+        value
+    end
+  end
+
+  defp file_sha256(path) do
+    case File.read(path) do
+      {:ok, bytes} -> Base.encode16(:crypto.hash(:sha256, bytes), case: :lower)
+      {:error, _} -> nil
     end
   end
 

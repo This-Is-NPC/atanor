@@ -91,15 +91,20 @@ defmodule Atanor.Fence do
   defp read_now(instance, config, id) do
     started = System.monotonic_time(:millisecond)
 
-    with {:ok, lease} <- read(config, id) do
-      record(instance, config, id, lease, started)
+    case read(config, id) do
+      {:ok, lease} ->
+        _ = record(instance, config, id, lease, started)
+        check_recorded_tenure(instance, config, id)
 
-      case Registry.fence_entry(instance, id) do
-        {_, :owned, epoch, deadline, _} -> if now(config) < deadline, do: {:ok, epoch, deadline}, else: :error
-        _ -> :error
-      end
-    else
-      {:error, _} -> :error
+      {:error, _} ->
+        :error
+    end
+  end
+
+  defp check_recorded_tenure(instance, config, id) do
+    case Registry.fence_entry(instance, id) do
+      {_, :owned, epoch, deadline, _} -> if now(config) < deadline, do: {:ok, epoch, deadline}, else: :error
+      _ -> :error
     end
   end
 
@@ -179,11 +184,12 @@ defmodule Atanor.Fence do
       Registry.fence_entry(instance, id) ||
         Registry.fence_put(instance, config.routing.owner_check_cells, {id, :owned, f.epoch, f.deadline, 0})
 
-    with {_, _, _, _, read_at} <- entry,
-         true <- mono - read_at >= every,
-         true <- Registry.fence_touch(instance, id, read_at, mono) do
-      Task.Supervisor.start_child(Atanor.Tasks.name(instance), fn -> refresh(instance, config, id) end)
-    end
+    _ =
+      with {_, _, _, _, read_at} <- entry,
+           true <- mono - read_at >= every,
+           true <- Registry.fence_touch(instance, id, read_at, mono) do
+        Task.Supervisor.start_child(Atanor.Tasks.name(instance), fn -> refresh(instance, config, id) end)
+      end
 
     f
   end
@@ -196,8 +202,9 @@ defmodule Atanor.Fence do
   def refresh_ahead(instance, config, id) do
     routing = config.routing
 
-    if Registry.claim_refresh(instance, id, div(routing.owner_check_ms * 3, 4), routing.owner_check_ms),
-      do: Task.Supervisor.start_child(Atanor.Tasks.name(instance), fn -> refresh(instance, config, id) end)
+    _ =
+      if Registry.claim_refresh(instance, id, div(routing.owner_check_ms * 3, 4), routing.owner_check_ms),
+        do: Task.Supervisor.start_child(Atanor.Tasks.name(instance), fn -> refresh(instance, config, id) end)
 
     :ok
   end
@@ -225,7 +232,7 @@ defmodule Atanor.Fence do
       {status, epoch, deadline} ->
         # A read that shows this node as owner is also the fresh lease read that `Dispatch` wants within
         # `routing.owner_check_ms` before it starts a handler: it need not read the lease again (design §8.13).
-        Registry.fence_merge(instance, config.routing.owner_check_cells, id, status, epoch, deadline, started)
+        Registry.fence_merge(instance, config.routing.owner_check_cells, id, {status, epoch, deadline}, started)
 
         # Only while the table still says owned at that epoch: a late read of an older epoch proves nothing.
         with {_, :owned, ^epoch, _, _} <- Registry.fence_entry(instance, id),

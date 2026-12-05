@@ -23,14 +23,17 @@ defmodule Atanor.Auth.Keys do
   alias Atanor.{Config, Egress, Request}
 
   @doc false
+  @spec child_spec(Config.t()) :: Supervisor.child_spec()
   def child_spec(%Config{} = config) do
     %{id: __MODULE__, start: {__MODULE__, :start_link, [config, []]}}
   end
 
   @doc "Options: `:clock`, a function returning milliseconds (tests)."
+  @spec start_link(Config.t(), keyword) :: GenServer.on_start()
   def start_link(%Config{} = config, opts \\ []),
     do: GenServer.start_link(__MODULE__, {config, opts}, name: server(config.name))
 
+  @spec server(atom) :: atom
   def server(name), do: Module.concat(name, AuthKeys)
 
   @doc """
@@ -77,7 +80,7 @@ defmodule Atanor.Auth.Keys do
   @impl true
   def init({config, opts}) do
     clock = Keyword.get(opts, :clock, fn -> System.monotonic_time(:millisecond) end)
-    :ets.new(server(config.name), [:named_table, :public, read_concurrency: true])
+    _ = :ets.new(server(config.name), [:named_table, :public, read_concurrency: true])
     :ets.insert(server(config.name), [{:clock, clock}, {:settings, config.oidc}])
     {:ok, %{name: config.name, settings: config.oidc, clock: clock, issuers: %{}}}
   end

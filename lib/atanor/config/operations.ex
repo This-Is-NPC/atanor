@@ -114,7 +114,7 @@ defmodule Atanor.Config.Operations do
   end
 
   defp check_rehearsal_fields!(rehearsal) do
-    check_rehearsal_positives!(rehearsal)
+    _ = check_rehearsal_positives!(rehearsal)
     check_rehearsal_options!(rehearsal)
   end
 

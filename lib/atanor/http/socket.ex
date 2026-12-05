@@ -5,8 +5,8 @@ defmodule Atanor.HTTP.Socket do
   # `Atanor.Dispatch`. The deployment is the one the upgrade request resolved.
   @behaviour WebSock
 
-  alias Atanor.{Dispatch, Env, Registry}
   alias Atanor.Diagnostics.Breadcrumb
+  alias Atanor.{Dispatch, Env, Registry}
 
   defstruct [:env, :cell, :worker, :started, :breadcrumb, :rate, :burst, :tokens, :refilled]
 
@@ -38,9 +38,14 @@ defmodule Atanor.HTTP.Socket do
     }
 
     # A socket on a protected route ends with its token (1008), whatever the idle timeout says.
-    if exp = arg[:expires_at],
-      do:
-        Process.send_after(self(), :atanor_token_expired, max(trunc(exp * 1000) - System.system_time(:millisecond), 0))
+    _ =
+      if exp = arg[:expires_at],
+        do:
+          Process.send_after(
+            self(),
+            :atanor_token_expired,
+            max(trunc(exp * 1000) - System.system_time(:millisecond), 0)
+          )
 
     :telemetry.execute([:atanor, :ws, :connect], %{count: 1}, meta(state))
     {:ok, state}
@@ -66,12 +71,13 @@ defmodule Atanor.HTTP.Socket do
   def terminate(reason, state) do
     Breadcrumb.hold(state.breadcrumb)
 
-    try do
-      Dispatch.execute(state.env, state.cell, {:ws_close, state.worker})
-    after
-      Breadcrumb.release(state.breadcrumb)
-      Breadcrumb.close(state.breadcrumb)
-    end
+    _ =
+      try do
+        Dispatch.execute(state.env, state.cell, {:ws_close, state.worker})
+      after
+        Breadcrumb.release(state.breadcrumb)
+        Breadcrumb.close(state.breadcrumb)
+      end
 
     duration = System.monotonic_time() - state.started
     :telemetry.execute([:atanor, :ws, :disconnect], %{duration: duration}, Map.put(meta(state), :reason, reason))
@@ -79,6 +85,7 @@ defmodule Atanor.HTTP.Socket do
 
   # Token bucket: `websocket.max_frames_per_s` refills, up to `websocket.frame_burst`. `now` is in milliseconds.
   @doc false
+  @spec take(map(), integer()) :: {:ok, map()} | :limit
   def take(state, now) do
     tokens = min(state.burst, state.tokens + (now - state.refilled) * state.rate / 1000)
     if tokens >= 1, do: {:ok, %{state | tokens: tokens - 1, refilled: now}}, else: :limit

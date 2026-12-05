@@ -20,5 +20,6 @@ defmodule Atanor.Deployment do
         }
 
   @doc "The worker's name."
+  @spec worker(t()) :: String.t()
   def worker(%__MODULE__{manifest: %{name: name}}), do: name
 end

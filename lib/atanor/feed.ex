@@ -44,11 +44,19 @@ defmodule Atanor.Feed do
       {:ok, records, next} ->
         changes = keep(records, namespace)
         rejected = report_rejected(instance, namespace, records)
-        emit_read(instance, namespace, :ok, length(records), length(changes), started, length(rejected))
+
+        emit_read(
+          instance,
+          namespace,
+          :ok,
+          %{records: length(records), kept: length(changes), rejected: length(rejected)},
+          started
+        )
+
         {:ok, changes, rejected, next}
 
       {:error, reason} ->
-        emit_read(instance, namespace, {:error, reason}, 0, 0, started)
+        emit_read(instance, namespace, {:error, reason}, %{records: 0, kept: 0, rejected: 0}, started)
         {:error, reason}
     end
   end
@@ -150,7 +158,14 @@ defmodule Atanor.Feed do
   end
 
   @doc false
-  def emit_read(instance, namespace, result, records, kept, started, rejected \\ 0) do
+  @spec emit_read(
+          atom,
+          String.t() | nil,
+          :ok | {:error, term},
+          %{records: non_neg_integer, kept: non_neg_integer, rejected: non_neg_integer},
+          integer
+        ) :: :ok
+  def emit_read(instance, namespace, result, %{records: records, kept: kept, rejected: rejected}, started) do
     meta = %{instance: instance, namespace: namespace}
 
     meta =
@@ -167,6 +182,7 @@ defmodule Atanor.Feed do
   end
 
   @doc false
+  @spec emit_error(atom, term, non_neg_integer) :: :ok
   def emit_error(instance, reason, retry_ms) do
     :telemetry.execute(
       [:atanor, :feed, :error],

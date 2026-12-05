@@ -36,7 +36,7 @@ defmodule Atanor.Restore do
         path = Path.join(root, entry),
         {:ok, %{mtime: mtime}} <- [File.stat(path, time: :posix)],
         mtime < cutoff,
-        do: File.rm_rf(path)
+        do: _ = File.rm_rf(path)
 
     :ok
   end

@@ -8,6 +8,10 @@ if Code.ensure_loaded?(Phoenix.LiveDashboard) do
 
     import Plug.Conn
 
+    alias Atanor.Admin.Throttle
+    alias Atanor.Dashboard.Endpoint
+    alias Atanor.Registry
+
     @key "atanor_dashboard"
 
     @impl true
@@ -30,6 +34,7 @@ if Code.ensure_loaded?(Phoenix.LiveDashboard) do
     end
 
     @doc "Whether a session map carries the sign-in."
+    @spec authorized?(term()) :: boolean()
     def authorized?(session), do: is_map(session) and Map.get(session, @key) == true
 
     # The pages that stay. LiveDashboard's Processes, Ports, Sockets, ETS and OS Data pages, and the
@@ -37,6 +42,8 @@ if Code.ensure_loaded?(Phoenix.LiveDashboard) do
     # hold secrets, and the dependency has no option to leave them out.
     @pages ~w(home metrics applications memory_allocators workers deployments routes cells alarms jobs)
 
+    @spec on_mount(:default, map(), map(), Phoenix.LiveView.Socket.t()) ::
+            {:cont | :halt, Phoenix.LiveView.Socket.t()}
     def on_mount(:default, params, session, socket) do
       cond do
         not authorized?(session) -> {:halt, Phoenix.LiveView.redirect(socket, to: "/")}
@@ -59,25 +66,25 @@ if Code.ensure_loaded?(Phoenix.LiveDashboard) do
     # The menu is built at mount from every page.
     defp hide_links(socket) do
       Phoenix.Component.update(socket, :menu, fn menu ->
-        links =
-          Enum.map(menu.links, fn
-            {:enabled, _anchor, route} = link -> if Atom.to_string(route) in @pages, do: link, else: :skip
-            {:disabled, _anchor} -> :skip
-            {:disabled, _anchor, _url} -> :skip
-            link -> link
-          end)
-
-        %{menu | links: links}
+        %{menu | links: Enum.map(menu.links, &filter_link/1)}
       end)
     end
 
+    defp filter_link({:enabled, _anchor, route} = link) do
+      if Atom.to_string(route) in @pages, do: link, else: :skip
+    end
+
+    defp filter_link({:disabled, _anchor}), do: :skip
+    defp filter_link({:disabled, _anchor, _url}), do: :skip
+    defp filter_link(link), do: link
+
     # Failed tokens are limited per client address, like the admin listener's.
     defp attempt(conn) do
-      name = Atanor.Dashboard.Endpoint.config(:atanor_instance)
-      limits = Atanor.Registry.config(name).dashboard
+      name = Endpoint.config(:atanor_instance)
+      limits = Registry.config(name).dashboard
 
       result =
-        Atanor.Admin.Throttle.run(name, :dashboard, conn.remote_ip, limits, fn ->
+        Throttle.run(name, :dashboard, conn.remote_ip, limits, fn ->
           if Plug.Crypto.secure_compare(conn.query_params["token"], limits.token),
             do: {:ok, :signed_in},
             else: {:error, :unauthorized}
@@ -120,8 +127,11 @@ if Code.ensure_loaded?(Phoenix.LiveDashboard) do
     @moduledoc false
     use Phoenix.LiveView.Socket
 
+    alias Atanor.Dashboard.Auth
+
+    @spec connect(map(), Phoenix.Socket.t(), map()) :: {:ok, Phoenix.Socket.t()} | :error
     def connect(_params, socket, connect_info) do
-      if Atanor.Dashboard.Auth.authorized?(connect_info[:session]), do: {:ok, socket}, else: :error
+      if Auth.authorized?(connect_info[:session]), do: {:ok, socket}, else: :error
     end
   end
 end

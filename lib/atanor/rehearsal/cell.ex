@@ -36,7 +36,7 @@ defmodule Atanor.Rehearsal.Cell do
 
     outcome =
       try do
-        restore_and_migrate(location, clock, cell, migrations, path, options, deadline)
+        restore_and_migrate(%{location: location, clock: clock}, cell, migrations, path, options, deadline)
       after
         File.rm(path)
       end
@@ -54,7 +54,7 @@ defmodule Atanor.Rehearsal.Cell do
     {namespace, key}
   end
 
-  defp restore_and_migrate(location, clock, cell, migrations, path, options, deadline) do
+  defp restore_and_migrate(%{location: location, clock: clock}, cell, migrations, path, options, deadline) do
     with {:ok, restored} <- restore(location, clock, cell, path, options),
          :ok <- not_empty(restored, path) do
       open_and_migrate(path, migrations, options, deadline)
@@ -89,33 +89,42 @@ defmodule Atanor.Rehearsal.Cell do
   defp migrate(conn, migrations, options, deadline) do
     max_version = migrations |> Enum.map(&elem(&1, 0)) |> Enum.max()
 
-    with {:ok, _} <- run(conn, "PRAGMA recursive_triggers = ON", deadline),
-         {:ok, from} <- user_version(conn, deadline),
-         :ok <- not_too_new(from, max_version),
-         {:ok, before} <- describe(conn, deadline),
-         :ok <- drop_capture_triggers(conn, deadline),
+    with {:ok, from, before} <- prepare_migration(conn, max_version, deadline),
          {:ok, applied} <- apply_all(conn, Enum.filter(migrations, &(elem(&1, 0) > from)), deadline),
          {:ok, integrity} <- integrity(conn, options.integrity_check, deadline),
          {:ok, after_state} <- describe(conn, deadline) do
-      {:ok,
-       %{
-         "outcome" => if(applied == [], do: "nothing_pending", else: "migrated"),
-         "from_version" => from,
-         "to_version" => max(from, max_version),
-         "applied" => Enum.map(applied, &elem(&1, 0)),
-         "version_durations_ms" => Map.new(applied, fn {version, ms} -> {Integer.to_string(version), ms} end),
-         "row_counts_before" => before.rows,
-         "row_counts_after" => after_state.rows,
-         "row_count_decreased" => for({table, n} <- before.rows, Map.get(after_state.rows, table, n) < n, do: table),
-         "schema_hash" => after_state.schema,
-         "integrity" => integrity,
-         "error" => nil
-       }
-       |> fail_on_integrity()}
+      {:ok, migration_report(from, max_version, applied, before, after_state, integrity)}
     else
       {:error, %{} = error} -> {:error, error}
       {:error, reason} -> {:error, timed_out(reason, nil) |> as_error("open")}
     end
+  end
+
+  defp prepare_migration(conn, max_version, deadline) do
+    with {:ok, _} <- run(conn, "PRAGMA recursive_triggers = ON", deadline),
+         {:ok, from} <- user_version(conn, deadline),
+         :ok <- not_too_new(from, max_version),
+         {:ok, before} <- describe(conn, deadline),
+         :ok <- drop_capture_triggers(conn, deadline) do
+      {:ok, from, before}
+    end
+  end
+
+  defp migration_report(from, max_version, applied, before, after_state, integrity) do
+    %{
+      "outcome" => if(applied == [], do: "nothing_pending", else: "migrated"),
+      "from_version" => from,
+      "to_version" => max(from, max_version),
+      "applied" => Enum.map(applied, &elem(&1, 0)),
+      "version_durations_ms" => Map.new(applied, fn {version, ms} -> {Integer.to_string(version), ms} end),
+      "row_counts_before" => before.rows,
+      "row_counts_after" => after_state.rows,
+      "row_count_decreased" => for({table, n} <- before.rows, Map.get(after_state.rows, table, n) < n, do: table),
+      "schema_hash" => after_state.schema,
+      "integrity" => integrity,
+      "error" => nil
+    }
+    |> fail_on_integrity()
   end
 
   # One statement with what is left of the cell's time budget; Alambique stops
@@ -177,7 +186,7 @@ defmodule Atanor.Rehearsal.Cell do
       :ok
     else
       {:error, reason} ->
-        if Sqlite.transaction_status(conn) == {:ok, :transaction}, do: Sqlite.execute(conn, "ROLLBACK")
+        _ = if Sqlite.transaction_status(conn) == {:ok, :transaction}, do: Sqlite.execute(conn, "ROLLBACK")
         {:error, timed_out(reason, version)}
     end
   end
@@ -196,15 +205,16 @@ defmodule Atanor.Rehearsal.Cell do
   defp timed_out(reason, _version), do: reason
 
   defp drop_capture_triggers(conn, deadline) do
-    with {:ok, %{rows: rows}} <- run(conn, @capture_triggers, deadline) do
-      Enum.reduce_while(rows, :ok, fn [name], :ok ->
-        case run(conn, "DROP TRIGGER main." <> Restore.quote_identifier(name), deadline) do
-          {:ok, _} -> {:cont, :ok}
-          {:error, reason} -> {:halt, {:error, error("open", nil, reason)}}
-        end
-      end)
-    else
+    case run(conn, @capture_triggers, deadline) do
+      {:ok, %{rows: rows}} -> Enum.reduce_while(rows, :ok, &drop_trigger(conn, &1, &2, deadline))
       {:error, reason} -> {:error, timed_out(reason, nil) |> as_error("open")}
+    end
+  end
+
+  defp drop_trigger(conn, [name], :ok, deadline) do
+    case run(conn, "DROP TRIGGER main." <> Restore.quote_identifier(name), deadline) do
+      {:ok, _} -> {:cont, :ok}
+      {:error, reason} -> {:halt, {:error, error("open", nil, reason)}}
     end
   end
 

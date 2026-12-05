@@ -110,19 +110,26 @@ defmodule Atanor.AwsCredentials do
   defp shared_files(config, home, read) do
     explicit = config["AWS_PROFILE"]
     profile = explicit || "default"
-    creds_path = config["AWS_SHARED_CREDENTIALS_FILE"] || (home && Path.join(home, ".aws/credentials"))
-    config_path = config["AWS_CONFIG_FILE"] || (home && Path.join(home, ".aws/config"))
+    creds_path = config["AWS_SHARED_CREDENTIALS_FILE"] || join_home(home, ".aws/credentials")
+    config_path = config["AWS_CONFIG_FILE"] || join_home(home, ".aws/config")
 
     with {:ok, creds} <- ini(creds_path, config["AWS_SHARED_CREDENTIALS_FILE"], read),
          {:ok, conf} <- ini(config_path, config["AWS_CONFIG_FILE"], read) do
-      from_creds = creds[profile]
-      from_conf = conf[if(profile == "default", do: "default", else: "profile " <> profile)]
+      resolve_profile(profile, explicit, creds, conf)
+    end
+  end
 
-      case merge(from_creds, from_conf) do
-        nil when explicit != nil -> {:error, "AWS_PROFILE #{profile} is in neither the credentials nor the config file"}
-        nil -> :skip
-        section -> profile_credentials(profile, section)
-      end
+  defp join_home(nil, _rel), do: nil
+  defp join_home(home, rel), do: Path.join(home, rel)
+
+  defp resolve_profile(profile, explicit, creds, conf) do
+    from_creds = creds[profile]
+    from_conf = conf[if(profile == "default", do: "default", else: "profile " <> profile)]
+
+    case merge(from_creds, from_conf) do
+      nil when explicit != nil -> {:error, "AWS_PROFILE #{profile} is in neither the credentials nor the config file"}
+      nil -> :skip
+      section -> profile_credentials(profile, section)
     end
   end
 
@@ -130,31 +137,40 @@ defmodule Atanor.AwsCredentials do
   defp merge(a, b), do: Map.merge(b || %{}, a || %{})
 
   defp profile_credentials(profile, section) do
-    unsupported =
-      cond do
-        section["credential_process"] -> "credential_process"
-        Enum.any?(Map.keys(section), &String.starts_with?(&1, "sso_")) -> "SSO"
-        section["role_arn"] || section["source_profile"] -> "assumed roles"
-        section["web_identity_token_file"] -> "web identity"
-        true -> nil
-      end
+    case unsupported_profile(section) do
+      nil ->
+        static_profile_credentials(profile, section)
 
-    cond do
       unsupported ->
         {:error,
          "profile #{profile} uses #{unsupported}, which the daemon does not support: " <>
            "give static keys, or set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY"}
-
-      section["aws_access_key_id"] && section["aws_secret_access_key"] ->
-        static(
-          "profile #{profile}",
-          {section["aws_access_key_id"], section["aws_secret_access_key"], section["aws_session_token"]}
-        )
-
-      true ->
-        {:error, "profile #{profile} has no aws_access_key_id and aws_secret_access_key"}
     end
   end
+
+  defp unsupported_profile(section) do
+    cond do
+      section["credential_process"] -> "credential_process"
+      Enum.any?(Map.keys(section), &String.starts_with?(&1, "sso_")) -> "SSO"
+      section["role_arn"] || section["source_profile"] -> "assumed roles"
+      section["web_identity_token_file"] -> "web identity"
+      true -> nil
+    end
+  end
+
+  defp static_profile_credentials(
+         profile,
+         %{
+           "aws_access_key_id" => access,
+           "aws_secret_access_key" => secret
+         } = section
+       )
+       when is_binary(access) and is_binary(secret) do
+    static("profile #{profile}", {access, secret, section["aws_session_token"]})
+  end
+
+  defp static_profile_credentials(profile, _section),
+    do: {:error, "profile #{profile} has no aws_access_key_id and aws_secret_access_key"}
 
   # A file the variable names must exist; a default path may be absent.
   defp ini(nil, _explicit, _read), do: {:ok, %{}}
@@ -222,6 +238,7 @@ defmodule Atanor.AwsCredentials do
   end
 
   @doc false
+  @spec child_spec({provider, keyword} | provider) :: Supervisor.child_spec()
   def child_spec({provider, opts}),
     do: %{id: __MODULE__, start: {__MODULE__, :start_link, [provider, opts]}, type: :worker}
 

@@ -81,16 +81,17 @@ defmodule Atanor.Jobs.Wake do
   def apply_rearm(_instance, _cell, {:inserted, _next}), do: :ok
 
   def apply_rearm(instance, cell, {:deleted, current, nonce, rows}) do
-    if rows > 0 and current != nil do
-      Alarms.delete_previous_index(
-        Store.handle(instance),
-        Registry.config(instance),
-        current,
-        @jobs_worker,
-        Record.cell_id!(cell),
-        nonce
-      )
-    end
+    _ =
+      if rows > 0 and current != nil do
+        Alarms.delete_previous_index(
+          Store.handle(instance),
+          Registry.config(instance),
+          current,
+          @jobs_worker,
+          Record.cell_id!(cell),
+          nonce
+        )
+      end
 
     :ok
   end
@@ -99,13 +100,14 @@ defmodule Atanor.Jobs.Wake do
     config = Registry.config(instance)
     id = Record.cell_id!(cell)
 
-    if rows > 0 do
-      delete_previous_if_present(instance, config, id, current, nonce)
-    else
-      # Another writer moved the row first and its row names its own entry: the one written here, under
-      # a nonce of its own, is referenced by no row.
-      Alarms.delete_index(Store.handle(instance), config, next, @jobs_worker, id, new_nonce)
-    end
+    _ =
+      if rows > 0 do
+        delete_previous_if_present(instance, config, id, current, nonce)
+      else
+        # Another writer moved the row first and its row names its own entry: the one written here, under
+        # a nonce of its own, is referenced by no row.
+        Alarms.delete_index(Store.handle(instance), config, next, @jobs_worker, id, new_nonce)
+      end
 
     :ok
   end
@@ -220,13 +222,15 @@ defmodule Atanor.Jobs.Wake do
   defp heal_index(_instance, _config, _id, _now, nil, _nonce), do: :ok
 
   defp heal_index(instance, config, id, now, at, nonce) do
-    if at <= now - config.alarms.timeout_ms do
-      store = Store.handle(instance)
-      key = Alarms.index_key(at, @jobs_worker, id, config.alarms.shards, nonce)
+    _ =
+      if at <= now - config.alarms.timeout_ms do
+        store = Store.handle(instance)
+        key = Alarms.index_key(at, @jobs_worker, id, config.alarms.shards, nonce)
 
-      if Store.head(store, key) == {:error, :not_found},
-        do: Alarms.put_index(store, config, at, @jobs_worker, id, nonce)
-    end
+        if Store.head(store, key) == {:error, :not_found} do
+          Alarms.put_index(store, config, at, @jobs_worker, id, nonce)
+        end
+      end
 
     :ok
   end

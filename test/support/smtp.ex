@@ -35,7 +35,7 @@ defmodule Atanor.Test.SmtpCallback do
   def handle_RCPT_extension(_extension, _state), do: :error
 
   @impl true
-  def handle_VRFY(_address, state), do: {:error, "252 VRFY disabled", state}
+  def handle_VRFY(_address, state), do: {:error, ~c"252 VRFY disabled", state}
 
   @impl true
   def handle_DATA(_from, _to, _data, %{recipient: nil} = state), do: {:error, "503 no recipient", state}
@@ -54,13 +54,13 @@ defmodule Atanor.Test.SmtpCallback do
   def handle_STARTTLS(state), do: state
 
   @impl true
-  def handle_other(_verb, _args, state), do: {"500 unknown command", state}
+  def handle_other(_verb, _args, state), do: {~c"500 unknown command", state}
 
   @impl true
   def code_change(_old, state, _extra), do: {:ok, state}
 
   @impl true
-  def terminate(_reason, _state), do: :ok
+  def terminate(reason, state), do: {:ok, reason, state}
 end
 
 defmodule Atanor.Test.SmtpWorker do

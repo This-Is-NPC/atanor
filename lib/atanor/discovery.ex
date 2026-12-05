@@ -62,8 +62,10 @@ defmodule Atanor.Discovery do
   `:peers` (a function that returns the listing), `:connect` (a function of a node that returns a
   boolean) and `:self`.
   """
+  @spec start_link(keyword) :: GenServer.on_start()
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
 
+  @spec child_spec(keyword) :: Supervisor.child_spec()
   def child_spec(opts), do: %{id: __MODULE__, start: {__MODULE__, :start_link, [opts]}}
 
   @doc "The refresh period of an instance: the registry's `refresh_ms`, else its `renew_ms`, else 10 s."
@@ -77,12 +79,13 @@ defmodule Atanor.Discovery do
     me = self()
     id = {__MODULE__, instance}
 
-    :telemetry.attach(
-      id,
-      [:alambique, :registry, :peers_changed],
-      &__MODULE__.peers_changed/4,
-      {me, instance}
-    )
+    _ =
+      :telemetry.attach(
+        id,
+        [:alambique, :registry, :peers_changed],
+        &__MODULE__.peers_changed/4,
+        {me, instance}
+      )
 
     {:ok, tasks} = Task.Supervisor.start_link()
 
@@ -105,6 +108,7 @@ defmodule Atanor.Discovery do
 
   @doc false
   # Runs in the registry process of Alambique: only tells this process.
+  @spec peers_changed([atom], map, map, term) :: term
   def peers_changed(_event, _measurements, %{instance: instance} = meta, {pid, instance}),
     do: send(pid, {:peers_changed, meta})
 
@@ -112,9 +116,9 @@ defmodule Atanor.Discovery do
 
   @impl true
   def handle_info({:peers_changed, meta}, state) do
-    announce(:joined, state.instance, Map.get(meta, :joined, []))
-    ignore(state, Map.get(meta, :joined, []))
-    announce(:left, state.instance, Map.get(meta, :left, []))
+    _ = announce(:joined, state.instance, Map.get(meta, :joined, []))
+    _ = ignore(state, Map.get(meta, :joined, []))
+    _ = announce(:left, state.instance, Map.get(meta, :left, []))
     {:noreply, dial(state)}
   end
 
@@ -166,13 +170,17 @@ defmodule Atanor.Discovery do
     connect = state.connect
 
     for node <- nodes do
-      Task.Supervisor.start_child(state.tasks, fn ->
-        send(me, {:dialed, node, if(connect.(node) == true, do: :ok, else: :failed)})
-      end)
+      _ =
+        Task.Supervisor.start_child(state.tasks, fn ->
+          send(me, {:dialed, node, dial_result(connect.(node))})
+        end)
     end
 
     %{state | dialing: Enum.into(nodes, state.dialing)}
   end
+
+  defp dial_result(true), do: :ok
+  defp dial_result(_), do: :failed
 
   defp ignore(state, peers) do
     for %{advertise: advertise, node_id: node_id} = peer <- peers, group_of(peer) != state.group do

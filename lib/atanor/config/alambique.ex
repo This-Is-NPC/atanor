@@ -51,7 +51,8 @@ defmodule Atanor.Config.Alambique do
     check_top_level!(opts)
     AlambiqueLimits.check_groups!(opts)
     feed = check_feed!(opts)
-    check_cross!(opts, feed)
+    _ = check_cross!(opts, feed)
+    :ok
   end
 
   @doc false
@@ -109,7 +110,7 @@ defmodule Atanor.Config.Alambique do
   end
 
   defp check_top_level!(opts) do
-    check_preset_and_budgets!(opts)
+    _ = check_preset_and_budgets!(opts)
     check_runtime_scalars!(opts)
     registry!(Keyword.get(opts, :registry, false), Keyword.get(opts, :skew_margin_ms, @alambique_skew_margin_ms))
     cell_options!(opts)

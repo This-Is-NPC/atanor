@@ -121,15 +121,17 @@ defmodule Atanor.Admin.Tokens do
   def list(name, after_id, limit) do
     start = after_id && key(after_id)
 
-    with {:ok, keys, next} <- Store.list(name, "tokens/", start, limit) do
-      records =
-        for key <- keys, {:ok, json, _, _} <- [Store.get(name, key)], {:ok, record} <- [Jason.decode(json)] do
-          public(record)
-        end
+    case Store.list(name, "tokens/", start, limit) do
+      {:ok, keys, next} ->
+        records =
+          for key <- keys, {:ok, json, _, _} <- [Store.get(name, key)], {:ok, record} <- [Jason.decode(json)] do
+            public(record)
+          end
 
-      {:ok, records, next && String.replace_prefix(next, "tokens/", "")}
-    else
-      {:error, reason} -> {:error, {:store, reason}}
+        {:ok, records, next && String.replace_prefix(next, "tokens/", "")}
+
+      {:error, reason} ->
+        {:error, {:store, reason}}
     end
   end
 
@@ -138,20 +140,23 @@ defmodule Atanor.Admin.Tokens do
   def revoke(name, id, revoked_by, attempt \\ 1) do
     with true <- Regex.match?(@id, id),
          {:ok, record, etag} <- read(name, id) do
-      if record["revoked_at"] do
-        {:ok, public(record)}
-      else
-        record = Map.merge(record, %{"revoked_at" => now(), "revoked_by" => revoked_by})
-
-        case Store.put(name, key(id), Jason.encode!(record), {:if_match, etag}) do
-          {:ok, _} -> {:ok, public(record)}
-          {:error, :precondition_failed} when attempt < @max_attempts -> revoke(name, id, revoked_by, attempt + 1)
-          {:error, reason} -> {:error, {:store, reason}}
-        end
-      end
+      apply_revoke(name, id, record, etag, revoked_by, attempt)
     else
       false -> {:error, :not_found}
       {:error, :not_found} -> {:error, :not_found}
+      {:error, reason} -> {:error, {:store, reason}}
+    end
+  end
+
+  defp apply_revoke(_name, _id, %{"revoked_at" => at} = record, _etag, _revoked_by, _attempt) when at != nil,
+    do: {:ok, public(record)}
+
+  defp apply_revoke(name, id, record, etag, revoked_by, attempt) do
+    record = Map.merge(record, %{"revoked_at" => now(), "revoked_by" => revoked_by})
+
+    case Store.put(name, key(id), Jason.encode!(record), {:if_match, etag}) do
+      {:ok, _} -> {:ok, public(record)}
+      {:error, :precondition_failed} when attempt < @max_attempts -> revoke(name, id, revoked_by, attempt + 1)
       {:error, reason} -> {:error, {:store, reason}}
     end
   end

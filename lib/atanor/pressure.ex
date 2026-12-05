@@ -18,9 +18,11 @@ defmodule Atanor.Pressure do
   @timeout_ms 15_000
 
   @doc false
+  @spec child_spec(map) :: Supervisor.child_spec()
   def child_spec(config), do: %{id: __MODULE__, start: {__MODULE__, :start_link, [config]}}
 
   @doc false
+  @spec start_link(map) :: GenServer.on_start()
   def start_link(config), do: GenServer.start_link(__MODULE__, config)
 
   @doc """

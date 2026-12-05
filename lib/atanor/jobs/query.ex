@@ -39,7 +39,7 @@ defmodule Atanor.Jobs.Query do
   def retry(instance, cell, id) do
     case Cell.transaction(instance, cell, &retry_tx(&1, instance, id)) do
       {:ok, {:ok, _worker}} ->
-        Record.delete_dead_index(instance, cell, id)
+        _ = Record.delete_dead_index(instance, cell, id)
         _ = Wake.rearm(instance, cell, nil, 0)
         :ok
 
@@ -56,7 +56,7 @@ defmodule Atanor.Jobs.Query do
   def discard(instance, cell, id) do
     case Cell.transaction(instance, cell, &discard_tx(&1, instance, id)) do
       {:ok, :ok} ->
-        Record.delete_dead_index(instance, cell, id)
+        _ = Record.delete_dead_index(instance, cell, id)
         _ = Wake.rearm(instance, cell, nil, 0)
         :ok
 

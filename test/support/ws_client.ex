@@ -3,6 +3,8 @@ defmodule Atanor.Test.WSClient do
 
   defstruct [:conn, :ref, :websocket, buffer: []]
 
+  # mint_web_socket 1.0 declares `fragment: tuple()` on @opaque t() while defaulting `fragment: nil`.
+  @dialyzer {:nowarn_function, connect: 3}
   @doc "Connects and upgrades. `{:error, status, body}` when the server answers without upgrading."
   def connect(port, path, headers \\ []) do
     {:ok, conn} = Mint.HTTP.connect(:http, "127.0.0.1", port, mode: :active)
@@ -24,8 +26,12 @@ defmodule Atanor.Test.WSClient do
     body = for {:data, ^ref, data} <- responses, into: "", do: data
 
     case Mint.WebSocket.new(conn, ref, status, resp_headers) do
-      {:ok, conn, websocket} -> {:ok, %__MODULE__{conn: conn, ref: ref, websocket: websocket}}
-      {:error, conn, _} -> Mint.HTTP.close(conn) && {:error, status, body}
+      {:ok, conn, websocket} ->
+        {:ok, %__MODULE__{conn: conn, ref: ref, websocket: websocket}}
+
+      {:error, conn, _} ->
+        _ = Mint.HTTP.close(conn)
+        {:error, status, body}
     end
   end
 

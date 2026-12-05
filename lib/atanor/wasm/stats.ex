@@ -10,9 +10,11 @@ defmodule Atanor.Wasm.Stats do
   The measurements are listed in [telemetry.md](telemetry.md).
   """
 
+  alias Atanor.Wasm.Native
+
   @doc "The native counters and gauges as a map of integers."
   @spec read() :: %{atom => integer}
-  def read, do: Atanor.Wasm.Native.stats()
+  def read, do: Native.stats()
 
   @doc "Emits `[:atanor, :wasm, :native, :stats]` with the current values."
   @spec emit() :: :ok

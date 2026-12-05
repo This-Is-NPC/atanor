@@ -50,6 +50,7 @@ defmodule Atanor.Signal do
   # Drains every running instance whose `stop.sigterm` is `:drain`, in parallel, then stops the VM with
   # status 1 if any left a cell to its lease. A drain that fails is a status 1 too, and the VM stops anyway.
   # A second SIGTERM joins the drains that run (it forces nothing; SIGKILL does).
+  @spec terminate() :: term
   def terminate do
     Logger.info("atanor: SIGTERM received, draining before the VM stops")
 

@@ -99,7 +99,7 @@ defmodule Atanor.HTTP do
     case Auth.check(name, config, conn.host, conn.request_path, conn.req_headers) do
       :open -> dispatch(conn, env, config)
       {:ok, claims} -> dispatch(put_req_header(conn, Auth.claims_header(), Auth.encode_claims(claims)), env, config)
-      {:reject, status, challenge, error, reason} -> deny(conn, env, config, status, challenge, error, reason)
+      {:reject, status, challenge, error, reason} -> deny(conn, env, config, {status, challenge, error, reason})
     end
   end
 
@@ -109,7 +109,7 @@ defmodule Atanor.HTTP do
 
   defp dispatch(conn, env, config), do: serve(conn, env, config)
 
-  defp deny(conn, env, config, status, challenge, error, reason) do
+  defp deny(conn, env, config, {status, challenge, error, reason}) do
     meta = %{reason: reason, status: status, host: conn.host, worker: Env.worker(env)}
     :telemetry.execute([:atanor, :auth, :reject], %{count: 1}, meta)
 
@@ -168,29 +168,19 @@ defmodule Atanor.HTTP do
     end)
   end
 
-  defp served(read, conn, env, config) do
-    case read do
-      {:ok, body, conn} ->
-        request = request(conn, body)
+  defp served({:ok, body, conn}, _orig_conn, env, config) do
+    request = request(conn, body)
 
-        case route(env, request) do
-          {:ok, cell, consistency} ->
-            case Dispatch.execute(%{env | consistency: consistency}, cell, {:http, request}) do
-              {:ok, response} -> write(conn, response)
-              {:error, reason} -> failure(conn, reason, config)
-            end
-
-          {:error, reason} ->
-            failure(conn, reason, config)
-        end
-
-      {:more, _, conn} ->
-        reject(conn, 413, :payload_too_large, env)
-
-      {:error, _} ->
-        reject(conn, 400, :bad_request, env)
+    with {:ok, cell, consistency} <- route(env, request),
+         {:ok, response} <- Dispatch.execute(%{env | consistency: consistency}, cell, {:http, request}) do
+      write(conn, response)
+    else
+      {:error, reason} -> failure(conn, reason, config)
     end
   end
+
+  defp served({:more, _, conn}, _orig_conn, env, _config), do: reject(conn, 413, :payload_too_large, env)
+  defp served({:error, _}, conn, env, _config), do: reject(conn, 400, :bad_request, env)
 
   defp failure(conn, :invalid_key, _config), do: json(conn, 400, "invalid_key")
 
@@ -290,7 +280,6 @@ defmodule Atanor.HTTP do
     options = [
       timeout: config.websocket.idle_timeout_ms,
       max_frame_size: config.websocket.max_frame_bytes,
-      max_fragmented_message_size: config.websocket.max_frame_bytes,
       compress: config.websocket.compress
     ]
 

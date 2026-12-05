@@ -90,6 +90,7 @@ defmodule Atanor.Unavailable do
 
   @doc false
   # Logs and emits `[:atanor, :foreign_store]` for a call refused toward `node`.
+  @spec foreign_store(atom, node) :: :ok
   def foreign_store(instance, node) do
     :telemetry.execute([:atanor, :foreign_store], %{count: 1}, %{instance: instance, node: node})
 

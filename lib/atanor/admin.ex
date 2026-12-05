@@ -29,12 +29,15 @@ defmodule Atanor.Admin do
   require Logger
 
   alias Atanor.Admin.{Audit, Reason, Scope, Throttle, Tokens}
+  alias Atanor.Auth.Keys
+  alias Atanor.{Deployments, Jobs, Manifest, Overview, Registry, Rehearsal, Sweeps}
   alias Atanor.Deployments.{Head, Service, Versions}
   alias Atanor.HTTP.Deadline
-  alias Atanor.{Deployments, Jobs, Manifest, Overview, Registry, Rehearsal, Sweeps}
   alias Atanor.Sweeps.Undo
+  alias Atanor.TCP.TLS
 
   @doc "Name of the admin listener process of the instance."
+  @spec listener(atom) :: atom
   def listener(name), do: Module.concat(name, Admin)
 
   @impl true
@@ -51,14 +54,7 @@ defmodule Atanor.Admin do
 
     case authenticate(conn, name) do
       {:ok, principal} ->
-        conn = assign(conn, :principal, principal)
-
-        if need == :any or Scope.allows?(scopes(principal), need) do
-          serve(conn, name, Registry.state(name))
-        else
-          body = %{error: "forbidden", required: Scope.format(need)}
-          if event, do: audited(conn, name, event, 403, body), else: json(conn, 403, body)
-        end
+        authorize_principal(assign(conn, :principal, principal), name, principal, need, event)
 
       {:error, :unauthorized} ->
         conn |> put_resp_header("www-authenticate", "Bearer") |> json(401, %{error: "unauthorized"})
@@ -80,6 +76,15 @@ defmodule Atanor.Admin do
 
       _ ->
         {:error, :unauthorized}
+    end
+  end
+
+  defp authorize_principal(conn, name, principal, need, event) do
+    if need == :any or Scope.allows?(scopes(principal), need) do
+      serve(conn, name, Registry.state(name))
+    else
+      body = %{error: "forbidden", required: Scope.format(need)}
+      if event, do: audited(conn, name, event, 403, body), else: json(conn, 403, body)
     end
   end
 
@@ -221,14 +226,14 @@ defmodule Atanor.Admin do
   # Forgets the OIDC keys this node cached (design §7.5); the next request fetches them again.
   defp flush_keys(conn, name) do
     action(conn, name, :flush_auth_keys, node())
-    json(conn, 200, %{node: node(), flushed: Atanor.Auth.Keys.flush(name)})
+    json(conn, 200, %{node: node(), flushed: Keys.flush(name)})
   end
 
   # New certificates for one listener; a failed load keeps the previous one (design §7.3).
   defp reload_tls(conn, name, listener) do
     action(conn, name, :reload_tls, listener)
 
-    case Atanor.TCP.TLS.reload(name, listener, :admin) do
+    case TLS.reload(name, listener, :admin) do
       :ok ->
         json(conn, 200, %{listener: listener, reloaded: true})
 
@@ -239,20 +244,18 @@ defmodule Atanor.Admin do
         json(conn, 409, %{error: "no_tls"})
 
       {:error, reason} ->
-        json(conn, 422, %{error: "reload_failed", reason: Atanor.TCP.TLS.format_error(reason)})
+        json(conn, 422, %{error: "reload_failed", reason: TLS.format_error(reason)})
     end
   end
 
   # Crashes and frozen cells.
   defp crashes(conn, name, params) do
-    with {:ok, limit} <- limit(params["limit"], Registry.config(name).admin) do
+    with_limit(conn, name, params, fn limit ->
       case Overview.crashes(name, node: params["node"], after: params["after"], limit: limit) do
         {:ok, page} -> json(conn, 200, page)
         {:error, reason} -> json(conn, 503, store_unavailable_body(reason))
       end
-    else
-      {:error, :invalid_limit} -> json(conn, 400, %{error: "invalid_limit"})
-    end
+    end)
   end
 
   defp crash(conn, name, node, id) do
@@ -314,16 +317,12 @@ defmodule Atanor.Admin do
   end
 
   defp jobs_cell(conn, name, ns, key, params) do
-    admin = Registry.config(name).admin
-
-    with {:ok, limit} <- limit(params["limit"], admin) do
+    with_limit(conn, name, params, fn limit ->
       case Overview.jobs_page(name, {ns, key}, after: params["after"], limit: limit, state: params["state"]) do
         {:ok, page} -> json(conn, 200, page)
         {:error, reason} -> json(conn, 503, store_unavailable_body(reason))
       end
-    else
-      {:error, :invalid_limit} -> json(conn, 400, %{error: "invalid_limit"})
-    end
+    end)
   end
 
   defp job(conn, name, ns, key, id) do
@@ -336,16 +335,12 @@ defmodule Atanor.Admin do
 
   # Operations.
   defp operations(conn, name, params) do
-    admin = Registry.config(name).admin
-
-    with {:ok, limit} <- limit(params["limit"], admin) do
+    with_limit(conn, name, params, fn limit ->
       case Overview.operations(name, params["after"], limit) do
         {:ok, operations} -> json(conn, 200, %{operations: operations})
         {:error, reason} -> json(conn, 503, store_unavailable_body(reason))
       end
-    else
-      {:error, :invalid_limit} -> json(conn, 400, %{error: "invalid_limit"})
-    end
+    end)
   end
 
   defp operation(conn, name, id) do
@@ -446,14 +441,12 @@ defmodule Atanor.Admin do
 
   # Migration rehearsals (design §17.3).
   defp rehearsals(conn, name, params) do
-    with {:ok, limit} <- limit(params["limit"], Registry.config(name).admin) do
+    with_limit(conn, name, params, fn limit ->
       case Rehearsal.list(name, limit) do
         {:ok, records} -> json(conn, 200, %{rehearsals: records})
         {:error, error} -> rehearsal_error(conn, error)
       end
-    else
-      {:error, :invalid_limit} -> json(conn, 400, %{error: "invalid_limit"})
-    end
+    end)
   end
 
   defp rehearsal(conn, name, id) do
@@ -509,21 +502,31 @@ defmodule Atanor.Admin do
          {:ok, expected} <- expected_hash(conn),
          event = Map.put(event, "version", version(expected)),
          {:ok, bytes, conn} <- read_package(conn, admin.max_package_bytes) do
-      case Service.upload(name, worker, bytes, expected,
-             max_bytes: admin.max_package_bytes,
-             activate: activate?,
-             uploaded_by: actor(conn.assigns.principal)
-           ) do
-        {:ok, package, head} ->
-          body = %{worker: worker, package_id: package.id, kind: package.manifest.kind, size: byte_size(bytes)}
-          audited(conn, name, %{event | "version" => package.id}, 201, activated(body, head))
-
-        {:error, error} ->
-          {status, body} = deploy_error(error, admin)
-          audited(conn, name, event, status, body)
-      end
+      run_upload(conn, %{
+        name: name,
+        worker: worker,
+        bytes: bytes,
+        expected: expected,
+        activate?: activate?,
+        admin: admin,
+        event: event
+      })
     else
       {:error, {status, body}} -> audited(conn, name, event, status, body)
+    end
+  end
+
+  defp run_upload(conn, %{name: name, worker: worker, bytes: bytes, admin: admin, event: event} = req) do
+    opts = [max_bytes: admin.max_package_bytes, activate: req.activate?, uploaded_by: actor(conn.assigns.principal)]
+
+    case Service.upload(name, worker, bytes, req.expected, opts) do
+      {:ok, package, head} ->
+        body = %{worker: worker, package_id: package.id, kind: package.manifest.kind, size: byte_size(bytes)}
+        audited(conn, name, %{event | "version" => package.id}, 201, activated(body, head))
+
+      {:error, error} ->
+        {status, body} = deploy_error(error, admin)
+        audited(conn, name, event, status, body)
     end
   end
 
@@ -666,29 +669,38 @@ defmodule Atanor.Admin do
   defp versions(conn, name, worker) do
     params = fetch_query_params(conn).query_params
 
+    case fetch_versions(name, worker, params) do
+      {:ok, body} -> json(conn, 200, body)
+      {:error, :not_found} -> json(conn, 404, %{error: "not_found"})
+      {:error, :invalid_limit} -> json(conn, 400, %{error: "invalid_limit"})
+      {:error, error} -> error_json(conn, error)
+    end
+  end
+
+  defp fetch_versions(name, worker, params) do
     with {:ok, limit} <- limit(params["limit"], Registry.config(name).admin),
          {:ok, head} <- head_or_blank(name, worker),
          {:ok, entries, next} <- Versions.list(name, worker, params["after"], limit),
          true <- head.revision > 0 or entries != [] do
-      mark = fn entry ->
-        id = entry["package_id"]
+      marked = Enum.map(entries, &mark_version(&1, head))
+      {:ok, Map.merge(Head.to_map(head), %{versions: marked, next: next})}
+    else
+      false -> {:error, :not_found}
+      {:error, _} = error -> error
+    end
+  end
 
-        state =
-          cond do
-            id == head.active -> "active"
-            id in head.previous -> "previous"
-            true -> nil
-          end
+  defp mark_version(entry, head) do
+    id = entry["package_id"]
 
-        Map.put(entry, "state", state)
+    state =
+      cond do
+        id == head.active -> "active"
+        id in head.previous -> "previous"
+        true -> nil
       end
 
-      json(conn, 200, Map.merge(Head.to_map(head), %{versions: Enum.map(entries, mark), next: next}))
-    else
-      false -> json(conn, 404, %{error: "not_found"})
-      {:error, :invalid_limit} -> json(conn, 400, %{error: "invalid_limit"})
-      {:error, error} -> error_json(conn, error)
-    end
+    Map.put(entry, "state", state)
   end
 
   defp head_or_blank(name, worker) do
@@ -763,14 +775,12 @@ defmodule Atanor.Admin do
   end
 
   defp tokens(conn, name, params) do
-    with {:ok, limit} <- limit(params["limit"], Registry.config(name).admin) do
+    with_limit(conn, name, params, fn limit ->
       case Tokens.list(name, params["after"], limit) do
         {:ok, records, next} -> json(conn, 200, %{tokens: records, next: next})
         {:error, {:store, reason}} -> store_unavailable(conn, reason)
       end
-    else
-      {:error, :invalid_limit} -> json(conn, 400, %{error: "invalid_limit"})
-    end
+    end)
   end
 
   defp token(conn, name, id) do
@@ -790,12 +800,17 @@ defmodule Atanor.Admin do
     do: audited(conn, name, event, 503, store_unavailable_body(reason))
 
   defp audit(conn, name, params) do
-    with {:ok, limit} <- limit(params["limit"], Registry.config(name).admin) do
+    with_limit(conn, name, params, fn limit ->
       case Audit.list(name, params["after"], limit) do
         {:ok, entries, next} -> json(conn, 200, %{entries: entries, next: next})
         {:error, reason} -> store_unavailable(conn, reason)
       end
-    else
+    end)
+  end
+
+  defp with_limit(conn, name, params, fun) do
+    case limit(params["limit"], Registry.config(name).admin) do
+      {:ok, limit} -> fun.(limit)
       {:error, :invalid_limit} -> json(conn, 400, %{error: "invalid_limit"})
     end
   end
@@ -828,7 +843,8 @@ defmodule Atanor.Admin do
 
   defp store_unavailable(conn, reason), do: json(conn, 503, store_unavailable_body(reason))
 
-  # The store's error can hold a response of the object store (bucket, keys, request ids): it goes to the log, not to the client.
+  # The store's error can hold a response of the object store (bucket, keys, request ids):
+  # it goes to the log, not to the client.
   defp store_unavailable_body(reason) do
     Logger.warning("atanor admin: store unavailable: " <> inspect(reason, limit: 20, printable_limit: 500))
     %{error: "store_unavailable"}

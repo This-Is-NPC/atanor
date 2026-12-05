@@ -20,7 +20,7 @@ defmodule Atanor.Config.Resources do
     memory = if Keyword.has_key?(opts, :hibernate_fraction), do: memory, else: default_hibernate(memory)
 
     check_memory_fractions!(memory)
-    check_memory_intervals_and_paths!(memory)
+    _ = check_memory_intervals_and_paths!(memory)
     memory
   end
 

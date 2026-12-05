@@ -28,8 +28,11 @@ defmodule Atanor.TCP do
 
   require Logger
 
+  @compile {:no_warn_undefined, :ranch}
+
   alias Atanor.{Registry, TCP.Connection, TCP.TLS}
 
+  @spec child_spec(Atanor.Config.t()) :: Supervisor.child_spec()
   def child_spec(config) do
     %{id: __MODULE__, start: {GenServer, :start_link, [__MODULE__, config, [name: server(config.name)]]}}
   end
@@ -50,7 +53,7 @@ defmodule Atanor.TCP do
   def port(instance, listener) do
     case GenServer.call(server(instance), {:listener, listener}) do
       %{kind: :ranch, ref: ref} ->
-        case apply(:ranch, :get_port, [ref]) do
+        case :ranch.get_port(ref) do
           port when is_integer(port) -> {:ok, port}
           _ -> :error
         end
@@ -228,7 +231,7 @@ defmodule Atanor.TCP do
 
       ref = {:atanor, config.name, listener.name}
 
-      case apply(:ranch, :start_listener, [
+      case :ranch.start_listener(
              ref,
              transport,
              trans_opts,
@@ -237,7 +240,7 @@ defmodule Atanor.TCP do
                instance: config.name,
                listener: listener.name
              }
-           ]) do
+           ) do
         {:ok, _pid} ->
           {:ok, put_listener(state, listener.name, %{kind: :ranch, ref: ref})}
 
@@ -300,7 +303,7 @@ defmodule Atanor.TCP do
   defp listener_pid(_listener), do: nil
 
   defp close(%{kind: :ranch, ref: ref}) do
-    _ = apply(:ranch, :stop_listener, [ref])
+    _ = :ranch.stop_listener(ref)
     :ok
   end
 

@@ -5,6 +5,9 @@ if Code.ensure_loaded?(Phoenix.LiveDashboard) do
     # telemetry events, which the metrics page charts (docs/telemetry.md).
     use GenServer
 
+    alias Atanor.Wasm.Stats
+
+    @spec start_link(pos_integer()) :: GenServer.on_start()
     def start_link(period_ms), do: GenServer.start_link(__MODULE__, period_ms)
 
     @impl true
@@ -15,7 +18,7 @@ if Code.ensure_loaded?(Phoenix.LiveDashboard) do
 
     @impl true
     def handle_info(:poll, period_ms) do
-      Atanor.Wasm.Stats.emit()
+      Stats.emit()
       Alambique.NativeStats.emit()
       Process.send_after(self(), :poll, period_ms)
       {:noreply, period_ms}

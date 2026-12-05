@@ -17,6 +17,7 @@ defmodule Atanor.WakeLog do
 
   @doc false
   # Counts the wake that succeeded (`wakes` of `GET /runtime`), then logs a slow one.
+  @spec handle([atom], map, map, atom) :: :ok | nil
   def handle(_event, %{duration: duration} = measurements, %{cell: cell} = meta, name) do
     ms = System.convert_time_unit(duration, :native, :millisecond)
     if name && meta[:result] == :ok, do: Atanor.Admission.wake(name, ms)

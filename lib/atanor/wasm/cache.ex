@@ -10,6 +10,7 @@ defmodule Atanor.Wasm.Cache do
 
   alias Atanor.Wasm.Native
 
+  @spec child_spec(map) :: Supervisor.child_spec()
   def child_spec(config) do
     %{id: __MODULE__, start: {GenServer, :start_link, [__MODULE__, config, [name: server(config.name)]]}}
   end
@@ -72,11 +73,11 @@ defmodule Atanor.Wasm.Cache do
 
   @impl true
   def init(config) do
-    Atanor.Wasm.configure(config.memory)
+    _ = Atanor.Wasm.configure(config.memory)
 
     with :ok <- Native.configure(engine_settings()),
          :ok <- Native.configure_compile(compile_settings()) do
-      :ets.new(table(config.name), [:named_table, :set, :protected, read_concurrency: true])
+      _ = :ets.new(table(config.name), [:named_table, :set, :protected, read_concurrency: true])
       {:ok, %{table: table(config.name), dir: Path.join(config.data_dir, "wasm"), waiting: %{}, started: %{}}}
     else
       {:error, reason} -> {:stop, {:wasm_not_configured, reason}}
@@ -86,24 +87,29 @@ defmodule Atanor.Wasm.Cache do
   @impl true
   def handle_call({:fetch, hash, bytes}, from, state) do
     case :ets.lookup(state.table, hash) do
-      [{_, compiled}] ->
-        {:reply, {:ok, compiled}, state}
+      [{_, compiled}] -> {:reply, {:ok, compiled}, state}
+      [] -> enqueue_compile(hash, bytes, from, state)
+    end
+  end
 
-      [] ->
-        waiting = Map.update(state.waiting, hash, [from], &[from | &1])
+  defp enqueue_compile(hash, bytes, from, state) do
+    waiting = Map.update(state.waiting, hash, [from], &[from | &1])
 
-        if Map.has_key?(state.waiting, hash) do
-          {:noreply, %{state | waiting: waiting}}
-        else
-          case Native.compile(bytes, state.dir, hash, self(), hash) do
-            :ok ->
-              started = Map.put(state.started, hash, {System.monotonic_time(), byte_size(bytes)})
-              {:noreply, %{state | waiting: waiting, started: started}}
+    if Map.has_key?(state.waiting, hash) do
+      {:noreply, %{state | waiting: waiting}}
+    else
+      start_compile(hash, bytes, waiting, state)
+    end
+  end
 
-            :overloaded ->
-              {:reply, {:error, "compile queue is full"}, state}
-          end
-        end
+  defp start_compile(hash, bytes, waiting, state) do
+    case Native.compile(bytes, state.dir, hash, self(), hash) do
+      :ok ->
+        started = Map.put(state.started, hash, {System.monotonic_time(), byte_size(bytes)})
+        {:noreply, %{state | waiting: waiting, started: started}}
+
+      :overloaded ->
+        {:reply, {:error, "compile queue is full"}, state}
     end
   end
 
