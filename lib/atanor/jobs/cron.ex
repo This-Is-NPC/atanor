@@ -159,20 +159,25 @@ defmodule Atanor.Jobs.Cron do
 
   defp bounds(text, min, max) do
     case String.split(text, "-", parts: 2) do
-      [single] ->
-        case parse_int(single) do
-          value when is_integer(value) and value in min..max//1 -> {:ok, value, value}
-          _ -> {:error, :out_of_range}
-        end
+      [single] -> bound_single(single, min, max)
+      [first, last] -> bound_range(first, last, min, max)
+    end
+  end
 
-      [first, last] ->
-        with first when is_integer(first) and first in min..max//1 <- parse_int(first),
-             last when is_integer(last) and last in min..max//1 <- parse_int(last),
-             true <- first <= last do
-          {:ok, first, last}
-        else
-          _ -> {:error, :bad_range}
-        end
+  defp bound_single(single, min, max) do
+    case parse_int(single) do
+      value when is_integer(value) and value in min..max//1 -> {:ok, value, value}
+      _ -> {:error, :out_of_range}
+    end
+  end
+
+  defp bound_range(first, last, min, max) do
+    with first when is_integer(first) and first in min..max//1 <- parse_int(first),
+         last when is_integer(last) and last in min..max//1 <- parse_int(last),
+         true <- first <= last do
+      {:ok, first, last}
+    else
+      _ -> {:error, :bad_range}
     end
   end
 

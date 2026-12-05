@@ -5,11 +5,13 @@ defmodule Atanor.Jobs.Slots do
 
   use GenServer
 
+  @spec child_spec(Atanor.Config.t()) :: Supervisor.child_spec()
   def child_spec(config) do
     %{id: __MODULE__, start: {GenServer, :start_link, [__MODULE__, config, [name: name(config.name)]]}}
   end
 
   @doc "The slots process of an instance."
+  @spec name(atom) :: atom
   def name(instance), do: Module.concat(instance, JobSlots)
 
   @doc """
