@@ -46,10 +46,27 @@ if Code.ensure_loaded?(Phoenix.LiveDashboard) do
             {:cont | :halt, Phoenix.LiveView.Socket.t()}
     def on_mount(:default, params, session, socket) do
       cond do
-        not authorized?(session) -> {:halt, Phoenix.LiveView.redirect(socket, to: "/")}
-        not in_scope?(params) -> {:halt, Phoenix.LiveView.redirect(socket, to: "/")}
-        true -> {:cont, Phoenix.LiveView.attach_hook(socket, :atanor_scope, :handle_params, &scope/3)}
+        not authorized?(session) ->
+          {:halt, Phoenix.LiveView.redirect(socket, to: "/")}
+
+        not in_scope?(params) ->
+          {:halt, Phoenix.LiveView.redirect(socket, to: "/")}
+
+        true ->
+          {:cont, socket |> attach_peer() |> Phoenix.LiveView.attach_hook(:atanor_scope, :handle_params, &scope/3)}
       end
+    end
+
+    defp attach_peer(socket) do
+      ip =
+        if Phoenix.LiveView.connected?(socket) do
+          case Phoenix.LiveView.get_connect_info(socket, :peer_data) do
+            %{address: address} -> address
+            _ -> nil
+          end
+        end
+
+      %{socket | private: Map.put(socket.private, :atanor_remote_ip, ip)}
     end
 
     # A patch inside the LiveView skips the plug and `on_mount`, so each one is checked again.

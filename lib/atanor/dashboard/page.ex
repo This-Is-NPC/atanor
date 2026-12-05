@@ -109,6 +109,75 @@ if Code.ensure_loaded?(Phoenix.LiveDashboard) do
       """
     end
 
+    attr :enabled, :boolean, required: true
+    attr :actor, :map, default: nil
+    attr :pending, :map, default: nil
+    attr :notice, :string, default: nil
+    attr :error, :string, default: nil
+
+    @doc "Per-session scoped admin token bar and explicit confirmation banner for opt-in actions."
+    @spec action_bar(map()) :: Phoenix.LiveView.Rendered.t()
+    def action_bar(assigns) do
+      ~H"""
+      <div :if={@enabled} class="card mb-4">
+        <div class="card-body">
+          <h6 class="card-title mb-2">Operational actions</h6>
+          <div :if={@actor} class="d-flex align-items-center flex-wrap">
+            <span>
+              Unlocked as <strong>{@actor.name}</strong> (<code>{@actor.id}</code>).
+            </span>
+            <button type="button" phx-click="lock_actions" class="btn btn-sm btn-outline-secondary ml-2">
+              Lock actions
+            </button>
+          </div>
+          <div :if={!@actor}>
+            <form phx-submit="unlock_actions" class="form-inline">
+              <input
+                type="password"
+                name="token"
+                value=""
+                autocomplete="off"
+                placeholder="Scoped cluster:admin token"
+                class="form-control form-control-sm mr-2"
+              />
+              <button type="submit" class="btn btn-sm btn-primary">Unlock actions</button>
+            </form>
+            <small class="text-muted d-block mt-1">
+              Present a scoped <code>cluster:admin</code> token for this session. Every action requires confirmation
+              and writes an entry to the admin audit log.
+            </small>
+          </div>
+          <div :if={@notice} class="alert alert-success mt-3 mb-0">{@notice}</div>
+          <div :if={@error} class="alert alert-danger mt-3 mb-0">{@error}</div>
+          <div :if={@pending} class="alert alert-warning mt-3 mb-0">
+            <div class="mb-2">
+              Confirm action: <strong>{@pending.label}</strong>
+            </div>
+            <div :if={@actor}>
+              <button
+                type="button"
+                phx-click="confirm_action"
+                phx-value-confirm-id={@pending.id}
+                class="btn btn-sm btn-danger"
+              >
+                Confirm
+              </button>
+              <button type="button" phx-click="cancel_action" class="btn btn-sm btn-secondary ml-2">
+                Cancel
+              </button>
+            </div>
+            <div :if={!@actor}>
+              <span class="mr-2">Unlock actions with a scoped <code>cluster:admin</code> token above first.</span>
+              <button type="button" phx-click="cancel_action" class="btn btn-sm btn-secondary">
+                Cancel
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+      """
+    end
+
     @doc "The first 12 characters of a package id."
     @spec short(String.t() | nil) :: String.t()
     def short(nil), do: "-"

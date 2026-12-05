@@ -1,8 +1,10 @@
 defmodule Atanor.Dashboard do
   @moduledoc """
-  The read-only dashboard (design §10.1): a Phoenix LiveDashboard with pages for
-  the workers, deployments, routes, cells and alarms of an instance, and the
-  metrics built from its telemetry events.
+  The dashboard (design §10.1): a Phoenix LiveDashboard with pages for
+  the workers, deployments, routes, cells, alarms and jobs of an instance, and
+  the metrics built from its telemetry events. It is read-only by default; opt-in
+  audited operational actions are enabled only with `dashboard: [actions: true]`
+  and require a per-session scoped `cluster:admin` token.
 
   The runtime does not depend on Phoenix. The dashboard is compiled only when
   your project also depends on the packages listed by `dependencies/0`, and it

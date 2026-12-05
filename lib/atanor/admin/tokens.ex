@@ -19,8 +19,12 @@ defmodule Atanor.Admin.Tokens do
   @max_name 100
   @max_description 1_000
   @max_attempts 8
+  @default_max_scopes 64
+  @default_unknown_token_ms 2_000
+  @default_unknown_tokens 1_000
 
-  @type principal :: :operator | %{id: String.t(), name: String.t(), scopes: [Scope.t()]}
+  @type scoped_principal :: %{id: String.t(), name: String.t(), scopes: [Scope.t()]}
+  @type principal :: :operator | scoped_principal
 
   @doc """
   Creates a token. Attributes (string keys): `"name"` (required),
@@ -30,11 +34,9 @@ defmodule Atanor.Admin.Tokens do
   """
   @spec create(atom, map, String.t()) :: {:ok, map, String.t()} | {:error, {:invalid, String.t()} | term}
   def create(name, attrs, created_by) do
-    max_scopes = Registry.config(name).admin.max_scopes
-
     with {:ok, token_name} <- text(attrs["name"], "name", @max_name, true),
          {:ok, description} <- text(attrs["description"], "description", @max_description, false),
-         {:ok, scopes} <- scopes(attrs["scopes"], max_scopes),
+         {:ok, scopes} <- scopes(attrs["scopes"], max_scopes(name)),
          {:ok, expires_at} <- expiry(attrs["expires_at"]) do
       id = "atn_" <> Base.encode16(:crypto.strong_rand_bytes(12), case: :lower)
       secret = Base.url_encode64(:crypto.strong_rand_bytes(32), padding: false)
@@ -61,23 +63,46 @@ defmodule Atanor.Admin.Tokens do
   @doc "Finds the principal of a bearer token."
   @spec authenticate(atom, String.t()) :: {:ok, principal} | {:error, :unauthorized | {:store, term}}
   def authenticate(name, bearer) do
-    operator = Registry.config(name).admin.token
+    operator = with %{token: token} <- Registry.config(name).admin, do: token
 
-    cond do
-      Plug.Crypto.secure_compare(bearer, operator) -> {:ok, :operator}
-      match = Regex.run(@format, bearer) -> scoped(name, match)
-      true -> {:error, :unauthorized}
+    if is_binary(operator) and Plug.Crypto.secure_compare(bearer, operator) do
+      {:ok, :operator}
+    else
+      authenticate_scoped(name, bearer)
     end
   end
+
+  @doc "Finds the scoped token principal of a bearer token; rejects the node operator token."
+  @spec authenticate_scoped(atom, term) :: {:ok, scoped_principal} | {:error, :unauthorized | {:store, term}}
+  def authenticate_scoped(name, bearer) when is_binary(bearer) do
+    case Regex.run(@format, bearer) do
+      nil -> {:error, :unauthorized}
+      match -> scoped(name, match)
+    end
+  end
+
+  def authenticate_scoped(_name, _bearer), do: {:error, :unauthorized}
 
   # An id the store does not have is refused from memory for `admin.unknown_token_ms`, so well-formed
   # random tokens do not each cost a store read. A token created meanwhile works after that time.
   defp scoped(name, [_, id, secret]) do
-    admin = Registry.config(name).admin
+    limits = unknown_token_limits(name)
 
-    if Registry.unknown_token?(name, id, admin.unknown_token_ms),
+    if Registry.unknown_token?(name, id, limits.unknown_token_ms),
       do: {:error, :unauthorized},
-      else: scoped(name, id, secret, admin)
+      else: scoped(name, id, secret, limits)
+  end
+
+  defp max_scopes(name) do
+    case Registry.config(name).admin do
+      %{max_scopes: max} -> max
+      nil -> @default_max_scopes
+    end
+  end
+
+  defp unknown_token_limits(name) do
+    Registry.config(name).admin ||
+      %{unknown_token_ms: @default_unknown_token_ms, unknown_tokens: @default_unknown_tokens}
   end
 
   defp scoped(name, id, secret, admin) do

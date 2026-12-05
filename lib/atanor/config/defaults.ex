@@ -151,6 +151,7 @@ defmodule Atanor.Config.Defaults do
 
   @overview %{timeout_ms: 5_000}
   @metadata %{page_size: 1_000}
+  @dashboard %{page_size: 50, max_page_size: 500, poll_ms: 5_000, cookie_max_age_s: 86_400, actions: false}
   @sockets %{attach_timeout_ms: 5_000, max_attachments: 16}
   @wasm %{
     max_batch_bytes: 67_108_864,
@@ -353,6 +354,10 @@ defmodule Atanor.Config.Defaults do
   @doc false
   @spec metadata() :: map
   def metadata, do: @metadata
+
+  @doc false
+  @spec dashboard() :: map
+  def dashboard, do: @dashboard
 
   @doc false
   @spec sockets() :: map

@@ -80,6 +80,8 @@ defmodule Atanor.Daemon do
     {"ATANOR_ADMIN_TOKEN", :secret, "The admin token, at least 32 bytes. Without it there is no admin API."},
     {"ATANOR_DASHBOARD_LISTEN", :listen, "The dashboard, `ip:port`. Default `0.0.0.0:4002`."},
     {"ATANOR_DASHBOARD_TOKEN", :secret, "The dashboard token, at least 32 bytes. Without it there is no dashboard."},
+    {"ATANOR_DASHBOARD_ACTIONS", :boolean,
+     "Whether the dashboard enables opt-in operational actions (`dashboard: [actions:]`). Default false: read-only."},
     {"ATANOR_HOSTS", :grants,
      "The HTTP hosts each worker may claim in its routes (`hosts:`), `worker=host,host;worker=*.domain`; `*` allows any host. Default: unset, any host."},
     {"ATANOR_HTTP_ALLOW", :grants,
@@ -679,7 +681,9 @@ defmodule Atanor.Daemon do
       header_timeout_ms: v["ATANOR_ADMIN_HEADER_TIMEOUT_MS"],
       body_timeout_ms: v["ATANOR_ADMIN_BODY_TIMEOUT_MS"]
     )
-    |> put_listener(:dashboard, v["ATANOR_DASHBOARD_LISTEN"], 4002, v["ATANOR_DASHBOARD_TOKEN"])
+    |> put_listener(:dashboard, v["ATANOR_DASHBOARD_LISTEN"], 4002, v["ATANOR_DASHBOARD_TOKEN"],
+      actions: v["ATANOR_DASHBOARD_ACTIONS"]
+    )
     |> put_group(:release, id: v["ATANOR_RELEASE"])
     |> put_group(:memory, limit_bytes: v["ATANOR_MEMORY_LIMIT"])
     |> put_group(:disk, max_bytes: v["ATANOR_DISK_LIMIT"])
@@ -758,7 +762,6 @@ defmodule Atanor.Daemon do
   defp put_unless(opts, true, _key, _value), do: opts
   defp put_unless(opts, false, key, value), do: opts ++ [{key, value}]
 
-  defp put_listener(opts, name, listen, port, token, extra \\ [])
   defp put_listener(opts, _name, nil, _port, nil, _extra), do: opts
 
   defp put_listener(opts, name, listen, port, token, extra) do

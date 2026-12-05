@@ -1,8 +1,9 @@
 # Dashboard screens
 
 The dashboard is a Phoenix LiveDashboard with six pages of Atanor's and its
-Metrics page. It is read-only. To open it, see
-[how-to-open-the-dashboard.md](how-to-open-the-dashboard.md). The other menu
+Metrics page. It is read-only by default; opt-in operational actions are
+enabled with `dashboard: [actions: true]` (`ATANOR_DASHBOARD_ACTIONS=true`). To
+open it, see [how-to-open-the-dashboard.md](how-to-open-the-dashboard.md). The other menu
 entries (Home, Memory Allocators, Applications) are LiveDashboard's own and
 describe the BEAM node. The Processes, Ports, Sockets, ETS and OS Data pages,
 and the detail view of a process, port or table, are not served: they show
@@ -50,7 +51,10 @@ of the selected node.
 The cells that are awake on the selected node, with their namespace and key,
 and their number in the title. The list is in id order, 50 a page (`?limit=`,
 1 to 500): **Next page** continues after the last cell shown and **First page**
-goes back. A cell that has just woken or stopped may be missing or late.
+goes back. A cell that has just woken or stopped may be missing or late. When
+`dashboard: [actions: true]` is enabled, the page also shows the operational
+actions bar (requiring a per-session scoped `cluster:admin` token) and an
+**Unfreeze cell** form with explicit confirmation and audit logging.
 
 ## 5. Alarms
 
@@ -68,8 +72,10 @@ is in key order (by minute, then shard) rather than strictly by due time.
 The bulk-operation records with state, selector, cursor, dispatched/skipped/
 failed and driver; the job-slot counts of the selected node; the dead letters
 from the store index; and, when the URL has `?cell=namespace.key`, that cell's
-jobs with state, attempts and due time. It is read-only: pause, cancel and
-dead-letter retry use the admin API.
+jobs with state, attempts and due time. By default it is read-only. When
+`dashboard: [actions: true]` is enabled, unlocking the session with a scoped
+`cluster:admin` token adds confirmed, audited controls to pause, resume or
+cancel sweep operations and to requeue or discard dead jobs.
 
 ## 7. Metrics
 
