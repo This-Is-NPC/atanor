@@ -28,3 +28,33 @@ getrandom = "0.4"
 wat = "1"
 tempfile = "3.27.0"
 proptest = "1"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+# Thresholds (cognitive complexity, lines, arguments) and the test exemptions
+# are in clippy.toml.
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+missing_safety_doc = "deny"
+multiple_unsafe_ops_per_block = "deny"
+unnecessary_safety_comment = "deny"
+allow_attributes_without_reason = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+cast_possible_truncation = "deny"
+cast_sign_loss = "deny"
+cognitive_complexity = "deny"
+too_many_lines = "deny"
+too_many_arguments = "deny"
+
+# Panics unwind in every profile: rustler turns a panic in a NIF into an
+# Erlang exception and pool threads catch panics instead of shrinking the pool.
+# Never "abort": the first panic would stop the whole VM.
+[profile.dev]
+panic = "unwind"
+
+[profile.release]
+panic = "unwind"
