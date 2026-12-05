@@ -20,9 +20,7 @@ pub fn handle(request: Request) -> Response {
         }
         "feed-position" => match feed::feed_position() {
             Ok(pos) => Response::text(200, pos),
-            Err(FeedError::NotGranted(what)) => {
-                Response::text(403, format!("not granted: {what}"))
-            }
+            Err(FeedError::NotGranted(what)) => Response::text(403, format!("not granted: {what}")),
             Err(FeedError::Failed(m)) => Response::text(500, format!("failed: {m}")),
         },
         "changes" => {
