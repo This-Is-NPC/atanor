@@ -248,7 +248,24 @@ Atanor passes through.
   is a 503 `overloaded`. A value you give wins. The daemon sizes the schedulers to the CPU quota
   ([Dirty IO threads and the CPU quota](#dirty-io-threads-and-the-cpu-quota)).
 - `sql: [script_timeout_ms:]` (60,000) bounds a migration, a script and
-  Alambique's own statements.
+  Alambique's own statements. `sql: [locking_mode:]` (`:normal` or `:exclusive`)
+  and `sql: [orphan_frames:]` (`:stop` or `:replicate`) pass through and are
+  checked at start; `locking_mode: :exclusive` requires `lazy_restore: false`,
+  `awake: [idle_close_after_ms: nil]` and `feed: [hand_over:]` other than `:sender`.
+- `preset:` (`:high_density`, `:low_latency`, `:low_memory`, or `nil`) layers
+  opinionated Alambique cell defaults between Alambique's base defaults and
+  explicit options. `memory_budget_bytes:` and `disk_budget_bytes:` (nil or
+  positive integer) let Alambique derive its own `awake` or `wal`/`local_cache`
+  caps directly; when set, Atanor leaves those groups to Alambique instead of
+  deriving them from `:memory` or `:disk`.
+- `cell_options:` (`{module, function}` or `{module, function, extra_args}`),
+  `cell_options_timeout_ms:` (below the lease renewal floor when a callback is
+  set) and `cell_options_invalid:` (`:fallback` or `:refuse`) let a host resolve
+  per-cell awake/SQL/restore options at wake, clamped by `awake:
+  [cell_cache_kib_max:, cell_idle_timeout_ms_min:, cell_idle_timeout_ms_max:]`.
+- `encryption:` (`false`, `nil`, or `[provider: {module, config},
+  allow_plaintext: true | false]`) enables client-side per-cell AES-256-GCM
+  envelope encryption through an `Alambique.KeyProvider` implementation.
 - `compaction: [moved_scan_ms:, moved_scan_page:]` (60,000 and 100) set how
   often the store is scanned for the cleanups of moved cells, and the page of
   that scan.
@@ -311,15 +328,23 @@ working set stays at the mark trades memory for wakes. The count is `pressure`
 in `GET /runtime` and `[:atanor, :memory, :pressure]`
 ([telemetry](telemetry.md)).
 
-**Shrinking idle cells.** `alambique: [awake: [idle_cache_after_ms: ms]]`
+**Shrinking and closing idle cells.** `alambique: [awake: [idle_cache_after_ms: ms]]`
 (off by default) makes an awake cell with no call for `ms` lower its page
 cache from `cache_kib` (512) to `awake: [idle_cache_kib:]` (64) and, with
 `awake: [idle_gc: true]` (the default), collect its own garbage. The next call
-gives the cell its full cache back. `ms` must be below `idle_timeout_ms` and
+gives the cell its full cache back. `alambique: [awake: [idle_close_after_ms: ms]]`
+(off by default) closes the cell's SQLite connection while keeping its lease and
+process until `idle_timeout_ms`; it must be below `idle_timeout_ms`, above
+`idle_cache_after_ms` when both are set, and cannot be combined with
+`sql: [locking_mode: :exclusive]`. `awake: [lookaside_bytes:, lookaside_count:]`
+tune SQLite's per-connection lookaside buffer (Alambique's default is 512 bytes
+by 16 slots; 0 disables it; both `nil` keep SQLite's default).
+`idle_cache_after_ms` must be below `idle_timeout_ms` and
 `idle_cache_kib` below `cache_kib`; the node refuses to start otherwise. The
 cost is cold pages: the first call after a shrink reads its pages again, and a
 cell called a little less often than every `ms` meets a cold cache on every
-call. The options apply to every cell of the node. Under memory pressure the
+call. The options apply to every cell of the node unless overridden by
+`cell_options:`. Under memory pressure the
 node still hibernates the least recently used idle cells, which are the ones
 already shrunk, so the shrink delays the pressure mark more than it removes
 hibernations.
@@ -448,9 +473,19 @@ The feed cannot be turned off (`feed: false` is refused).
 `feed: [tables:, other_tables:]` leaves tables or columns out of the feed
 (`Atanor.Change.row` then lacks them; [how to follow
 changes](how-to-follow-cell-changes.md#leave-columns-out-of-the-feed)).
+`feed: [hand_over:]` (`:cell`, `:sender` or `:native`), `feed: [reader_close:]`
+(`:after_read` or `:after_burst`, only with `:sender`), `feed: [reader_cache_kib:]`
+(only with `:sender`), `feed: [cleanup:]`, `feed: [cleanup_after_ms:]`,
+`feed: [cleanup_rows:]` and `feed: [hand_over_rows:]` are checked at start and
+passed through.
 
 **Snapshots and restores.** `compaction: [snapshot_ratio:, snapshot_keep_ms:, ...]`,
-`restore:` and `lazy_restore: [min_bytes:]` keep Alambique's defaults.
+`restore:` and `lazy_restore: [min_bytes:, mode:, page_sidecar:, verify_bytes:,
+verify_reads:, verify_writes:, concurrency:, batch_bytes:, miss_pages:]` keep
+Alambique's defaults and are checked at start. `lazy_restore: [mode:]` chooses
+`:ranged` (default) or `:whole`, and `lazy_restore: [page_sidecar: true]`
+publishes `.pages` page-hash sidecars so ranged restores verify pages without
+reading whole objects.
 
 **Commits.** A cell's commits are pipelined (`alambique: [pipeline_depth: 8]`
 by default).

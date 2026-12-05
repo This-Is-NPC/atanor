@@ -139,11 +139,20 @@ Guide: [how-to-partition-a-cell.md](how-to-partition-a-cell.md).
 ### 4.3 Limits on cell calls and their errors
 
 Atanor passes `alambique:` options through; an unknown key or a wrong value raises
-`ArgumentError` at start. Defaults: `sql: [statement_timeout_ms:]` 10 000,
+`ArgumentError` at start. Top-level options checked at start include `:preset`
+(`:high_density`, `:low_latency`, `:low_memory`), `:memory_budget_bytes`,
+`:disk_budget_bytes`, `:cell_options`, `:cell_options_timeout_ms`,
+`:cell_options_invalid` (`:fallback` or `:refuse`) and `:encryption`
+(`Alambique.KeyProvider`). Defaults: `sql: [statement_timeout_ms:]` 10 000,
 `sql: [max_result_rows:]` 100 000, `sql: [max_result_bytes:]` 64 MiB,
+`sql: [locking_mode:]` `:normal`, `sql: [orphan_frames:]` `:stop`,
 `awake: [max_cells:]` 20 000, `awake: [max_pending:]` 10 000, `awake: [cache_kib:]` 512,
 `awake: [idle_cache_after_ms:]` `nil` (off; below `idle_timeout_ms` when set), `awake: [idle_cache_kib:]` 64
-(below `cache_kib`), `awake: [idle_gc:]` `true`, `awake: [track_bytes:]` `true`, `idle_timeout_ms` 300 000. `max_wakes` and `max_bytes` are derived from the memory limit.
+(below `cache_kib`), `awake: [idle_close_after_ms:]` `nil` (off; above `idle_cache_after_ms` and below
+`idle_timeout_ms` when set), `awake: [lookaside_bytes:]` 512, `awake: [lookaside_count:]` 16,
+`awake: [idle_gc:]` `true`, `awake: [track_bytes:]` `true`, `idle_timeout_ms` 300 000. `max_wakes` and `max_bytes`
+are derived from the memory limit unless `memory_budget_bytes` or explicit values are given; `wal` and `local_cache`
+derive from the disk budget unless `disk_budget_bytes` or explicit values are given.
 `feed: false` is refused.
 
 Memory: idle cells hibernate from 0.75 of the limit (`hibernate_fraction`); the ingress
@@ -352,11 +361,11 @@ Plug and WASM workers run on the ingress node, so each of their cell calls pays 
 
 ### 8.15 Placement of hot cells
 
-`Atanor.HotCells` moves a hot cell to another node with `Alambique.move/4`: the owner hibernates the cell and the target wakes it. The loop is off by default (`hot_cells: [enabled: true]`). Each node samples and decides only for the cells it serves. Other nodes' load arrives in a message every `interval_ms`.
+`Atanor.HotCells` moves a hot cell to another node with `Alambique.move/4`: a two-phase handoff that optionally runs preparatory compaction (`pre_compact`) and pre-warms the target's local cache (`pre_warm`, bounded by `pre_warm_timeout_ms`) while the owner keeps serving, then hibernates on the owner, catches up delta segments, and wakes on the target. The loop is off by default (`hot_cells: [enabled: true]`). Each node samples and decides only for the cells it serves. Other nodes' load arrives in a message every `interval_ms`.
 Metrics are reads and writes per second of a cell (counters in `Atanor.Cell`), `pending` of `Alambique.load/2` (calls waiting on the cell), and node CPU, the larger of the scheduler busy share and, on Linux, the machine's `/proc/stat` share (`os_cpu`). A cell is hot when a signal passes its enter threshold, and stays hot until all of them are under their exit thresholds.
 The decision (`Atanor.HotCells.Policy`) covers a cell hot for `sustain_ms`, hottest first, one move at a time. Skip a cell moved within `residence_ms`, and respect `max_moves` in progress and `node_cooldown_ms` for both nodes. `affinity` sends a ruled namespace to a node with the tag. Otherwise only a pressured node (CPU from `cpu_enter` to `cpu_exit`) gives a cell to the least loaded node whose CPU is at least `margin` points lower. A target must have been heard within `stale_ms`, and be alive, not leaving and not cut off.
 Safety does not depend on the loop: a move is hibernate then wake, and leases and epochs keep one writer per cell. The loop emits `[:atanor, :hot_cell, :sample]`, `[:atanor, :hot_cell, :decision]` and `[:atanor, :hot_cell, :move]` ([telemetry.md](telemetry.md)). `GET /hot-cells` shows one node's view. Guide: [how-to-place-hot-cells.md](how-to-place-hot-cells.md).
-Options (`hot_cells:`): `enabled` false, `interval_ms` 1000, `sustain_ms` 10000, `write_enter`/`write_exit` 500/250, `read_enter`/`read_exit` 2000/1000, `queue_enter`/`queue_exit` 50/10, `cpu_enter`/`cpu_exit` 70/50, `os_cpu` true, `margin` 20, `residence_ms` 300000, `node_cooldown_ms` 30000, `max_moves` 1, `move_timeout_ms` 15000, `release_deadline_ms` nil, `stale_ms` 5000, `max_tracked` 100, `move` true, `replicas` false, `replica_enter`/`replica_exit` 1000/500, `replica_hold_ms` 60000, `tags` [], `affinity` [].
+Options (`hot_cells:`): `enabled` false, `interval_ms` 1000, `sustain_ms` 10000, `write_enter`/`write_exit` 500/250, `read_enter`/`read_exit` 2000/1000, `queue_enter`/`queue_exit` 50/10, `cpu_enter`/`cpu_exit` 70/50, `os_cpu` true, `margin` 20, `residence_ms` 300000, `node_cooldown_ms` 30000, `max_moves` 1, `move_timeout_ms` 15000, `release_deadline_ms` nil, `pre_warm` true, `pre_compact` true, `pre_warm_timeout_ms` nil, `stale_ms` 5000, `max_tracked` 100, `move` true, `replicas` false, `replica_enter`/`replica_exit` 1000/500, `replica_hold_ms` 60000, `tags` [], `affinity` [].
 
 ### 8.16 Discovery through the store
 
@@ -378,7 +387,7 @@ Known limits are in [known-limitations.md](known-limitations.md).
 ### 10.2 Admin API
 
 `Atanor.Admin` is a Bandit listener (option `admin:`); there is no listener without the option. Every request needs `Authorization: Bearer <token>`, compared in constant time.
-An open store breaker does not make the node unready: `/health/ready` and `/health/serving` ignore it, and `/health` and `/runtime` show it as `store`. `Atanor.StoreLog` writes breaker changes and store failures to the node log.
+An open store breaker does not make the node unready: `/health/ready` and `/health/serving` ignore it, and `/health` and `/runtime` show it as `store` (including `first_failure` and `opened_by` when recorded). `Atanor.StoreLog` writes breaker changes (with `first_failure`/`opened_by` when present) and store failures (with `counted=true|false`) to the node log.
 Paths include `/health`, `/runtime`, `/deployments`, `/routes`, `/cells`, `/nodes`, `/jobs`, `/operations`, `/crashes`, `/rehearsals`, `/workers`, `/heads`, `/tokens` and `/audit`. Cluster-wide endpoints ask every node through `:erpc` with a 5 second timeout; a silent node shows `"status": "error"` and the response has `"partial": true`.
 [how-to-use-the-admin-api.md](how-to-use-the-admin-api.md) shows each endpoint.
 

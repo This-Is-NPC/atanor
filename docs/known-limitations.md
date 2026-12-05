@@ -77,20 +77,28 @@ The cost of one cell is in [cell-cost.md](cell-cost.md).
   `Atanor.Cell` (`Atanor.Env.query/5`) are counted: a read that calls Alambique directly is not seen. **Workaround.**
   Read through `Atanor.Env.query/5`, or turn the replicas on yourself with `Atanor.Cell.replicas/3`. **Evidence.**
   [how-to-read-from-replicas.md](how-to-read-from-replicas.md#errors).
-- **A hot-cell move interrupts the cell.** **What happens.** A move hibernates the cell and wakes it on another node.
-  Calls for the cell wait up to `move_timeout_ms` and then go to the new owner. The move is held while the cell
-  compacts, and the compaction competes with traffic for the store. The thresholds depend on your hardware.
-  **Workaround.** Keep `move: false` and use replicas for the reads, or measure your own hardware before you turn moves
-  on. **Evidence.** [how-to-place-hot-cells.md](how-to-place-hot-cells.md#what-to-expect).
+- **A hot-cell move briefly interrupts the cell at cutover.** **What happens.** A move uses Alambique's two-phase
+  handoff: while the current owner keeps serving, Alambique optionally runs preparatory compaction (`pre_compact`,
+  default `true`) and pre-warms the target's local cache (`pre_warm`, default `true`, bounded by `pre_warm_timeout_ms`),
+  then hibernates on the source, catches up delta segments, and wakes on the target. Calls wait across cutover (up to
+  `move_timeout_ms`), preparatory compaction and pre-warming compete with traffic for the store, and the hot-cell
+  thresholds depend on your hardware. **Workaround.** Keep `move: false` and use replicas for the reads, or tune
+  `pre_warm`, `pre_compact`, `pre_warm_timeout_ms` and `release_deadline_ms` against measurements on your hardware.
+  **Evidence.** `Alambique.Cell.Move`, `lib/atanor/hot_cells.ex`, and
+  [how-to-place-hot-cells.md](how-to-place-hot-cells.md#what-to-expect).
 - **A cluster of two nodes waits for the lease after a silent failure.** **What happens.** A node takes cells over only
   when it and the peers it reaches are a majority of the nodes it knows (`takeover: [quorum: true]`, the default). With
   two nodes, a silent failure waits for the lease of each cell to end (30 seconds by default). **Workaround.** Run
   three nodes, or accept the wait. **Evidence.** [how-to-run-a-cluster.md](how-to-run-a-cluster.md) and
   [design §8.10](design.md#810-acting-on-a-confirmed-failure).
-- **A rollback may not read the cells that a newer Alambique wrote.** **What happens.** A node that wrote cells with a
-  newer Alambique may not be readable by an older one. A rolling upgrade of three or more nodes in one group was not
-  tested. **Workaround.** Keep the backup from before the upgrade until the new version has run longer than your
-  rollback window. Workers roll back with `atanor rollback`. **Evidence.**
+- **Rollbacks across more than one storage format version are not supported, and multi-node rolling upgrades in one
+  group are untested.** **What happens.** Alambique negotiates an N / N-1 storage format version across cluster members
+  (`Alambique.Replication.Format`), so nodes one format version apart stay readable and can roll back across one step.
+  Skipping more than one format version (`min_readable > max_writable`) refuses writes, rolling back past an encryption
+  cutover (`allow_plaintext: false`) fails to read encrypted objects on nodes without encryption, and a rolling upgrade
+  of three or more Atanor nodes in one group has not been tested end-to-end. **Workaround.** Upgrade one release step
+  at a time, keep a backup from before the upgrade for your rollback window, and roll workers back with
+  `atanor rollback`. **Evidence.** `Alambique.Replication.Format` and
   [how-to-operate-atanor.md](how-to-operate-atanor.md#upgrade-to-a-new-version).
 - **Backups were tested only on SeaweedFS.** **What happens.** Atanor documents no backup of the bucket, and the copy
   is made with an S3 tool. A real S3, bucket versioning and lifecycle rules were not tested. **Workaround.** Test a
@@ -123,18 +131,23 @@ prints the requests per second, the CPU per request and the voluntary switches o
 and the switches: throughput varies between runs on a shared host, and these two figures separate the builds in every
 run.
 
-### The store breaker can open under overload
+### The store breaker can open under severe CPU starvation
 
-**What happens.** When the node is out of CPU, store calls can fail, and Alambique's store breaker (5 failures in a
-row, 5 s cool-down) opens. Some requests then answer 503 `store_unavailable` with `Retry-After`. The node log has `store_unavailable` in
-compaction, feed publish and the node registry while the breaker is open. The cause of the first failure is not known.
+**What happens.** Local overload that never reaches the store — pool waits, pool unavailability, pool supervisor exits
+(`Alambique.Store.Crash`), cancellations before connecting/sending (`:queued`, `:checked_out`), and deadline kills after
+a non-5xx response is received (`:received`, `Alambique.Store.Phase`) — is classified as `:local` and does not count
+toward Alambique's store breaker (`test/atanor/store_log_test.exs`). However, when a node is severely out of CPU,
+requests that have already started connecting or sending can still time out (`:timeout_connect`, `:timeout_recv`) and
+trip the breaker (5 failures in a row, 5 s cool-down), causing 503 `store_unavailable` responses with `Retry-After`
+until a probe succeeds.
 
-**Workaround.** A breaker that opens under overload is expected, and it can open again and again while the node is out
-of CPU. Retry the 503s that carry `Retry-After`.
+**Workaround.** Size CPU limits and admission gates so the node stays out of CPU starvation, and retry 503 responses
+that carry `Retry-After`. Inspect `first_failure` and `opened_by` in `GET /health`, `GET /runtime`, or the
+`atanor: store breaker open` log line (`Atanor.StoreLog`) to see which operation and failure reason tripped the
+breaker.
 
-**Evidence.** The node logs the breaker opening and closing and one line per store failure with its reason and
-whether the breaker counted it (`Atanor.StoreLog`, design §10.2). This entry stays open until the cause of the first
-failure is known.
+**Evidence.** `Alambique.Store.Breaker`, `Atanor.StoreLog`, `Atanor.Overview.store_breakers/1`, and
+`test/atanor/store_log_test.exs`. Full CPU-starvation load-lab verification has not been re-run.
 
 ### Pending jobs stay stuck in a restored cell that gets no new job
 
