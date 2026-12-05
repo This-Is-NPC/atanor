@@ -205,14 +205,87 @@ defmodule Atanor.DashboardTest do
       assert :error = Atanor.Dashboard.Socket.connect(%{}, %Phoenix.Socket{}, %{})
     end
 
-    test "a LiveView does not mount without the session" do
+    test "a LiveView does not mount without the session or outside the allowed scope" do
       socket = %Phoenix.LiveView.Socket{
         router: Atanor.Dashboard.Router,
         private: %{lifecycle: %Phoenix.LiveView.Lifecycle{}}
       }
 
-      assert {:halt, _} = Auth.on_mount(:default, %{}, %{}, socket)
-      assert {:cont, _} = Auth.on_mount(:default, %{}, %{"atanor_dashboard" => true}, socket)
+      for bad_session <- [
+            nil,
+            %{},
+            %{"atanor_dashboard" => false},
+            %{"atanor_dashboard" => "true"},
+            %{atanor_dashboard: true}
+          ] do
+        assert {:halt, _} = Auth.on_mount(:default, %{}, bad_session, socket)
+      end
+
+      valid_session = %{"atanor_dashboard" => true}
+
+      for bad_params <- [
+            :not_mounted_at_router,
+            nil,
+            %{"page" => nil},
+            %{"page" => "processes"},
+            %{"page" => "workers", "info" => "x"}
+          ] do
+        assert {:halt, _} = Auth.on_mount(:default, bad_params, valid_session, socket)
+      end
+
+      assert {:cont, _} = Auth.on_mount(:default, %{}, valid_session, socket)
+      assert {:cont, _} = Auth.on_mount(:default, %{"page" => "workers"}, valid_session, socket)
+    end
+
+    test "a LiveView join without a url is refused instead of skipping on_mount" do
+      start()
+      port = Atanor.Dashboard.port()
+      origin = {"origin", "http://127.0.0.1:#{port}"}
+
+      conn = get(signed_in(), "/workers")
+      html = html_response(conn, 200)
+      [_, csrf] = Regex.run(~r/name="csrf-token" content="([^"]+)"/, html)
+      [_, phx_id] = Regex.run(~r/id="(phx-[^"]+)"/, html)
+      [_, phx_session] = Regex.run(~r/data-phx-session="([^"]+)"/, html)
+      [_, phx_static] = Regex.run(~r/data-phx-static="([^"]+)"/, html)
+      cookie = {"cookie", "_atanor_dashboard=" <> conn.resp_cookies["_atanor_dashboard"].value}
+      ws_url = "/live/websocket?vsn=2.0.0&_csrf_token=" <> URI.encode_www_form(csrf)
+
+      {:ok, ws} = WSClient.connect(port, ws_url, [origin, cookie])
+      on_exit(fn -> WSClient.close(ws) end)
+
+      topic = "lv:" <> phx_id
+
+      join = fn ws, ref, payload ->
+        frame = Jason.encode!([ref, ref, topic, "phx_join", payload])
+        ws = WSClient.send_frame(ws, {:text, frame})
+        {{:text, reply}, ws} = WSClient.recv(ws, 5_000)
+        {Jason.decode!(reply), ws}
+      end
+
+      base = %{"session" => phx_session, "static" => phx_static, "params" => %{}}
+
+      # Joining a routed LiveView without "url" (CVE-2026-126334) or with a hostless "url"
+      # must be rejected rather than bypassing live_session on_mount hooks.
+      {reply, ws} = join.(ws, "1", base)
+
+      assert ["1", "1", ^topic, "phx_reply", %{"status" => "error", "response" => %{"reason" => "unauthorized"}}] =
+               reply
+
+      {reply, ws} = join.(ws, "2", Map.put(base, "url", ""))
+
+      assert ["2", "2", ^topic, "phx_reply", %{"status" => "error", "response" => %{"reason" => "unauthorized"}}] =
+               reply
+
+      # Joining an out-of-scope route invokes Auth.on_mount/4 and redirects to "/".
+      {reply, ws} = join.(ws, "3", Map.put(base, "url", "http://127.0.0.1:#{port}/processes"))
+
+      assert ["3", "3", ^topic, "phx_reply", %{"status" => "error", "response" => %{"redirect" => %{"to" => "/"}}}] =
+               reply
+
+      # Control: the same signed session succeeds when given its valid in-scope route URL.
+      {reply, _ws} = join.(ws, "4", Map.put(base, "url", "http://127.0.0.1:#{port}/workers"))
+      assert ["4", "4", ^topic, "phx_reply", %{"status" => "ok", "response" => %{"rendered" => %{}}}] = reply
     end
   end
 
