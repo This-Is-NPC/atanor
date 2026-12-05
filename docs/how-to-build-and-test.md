@@ -65,13 +65,13 @@ mise run build:cli         # the atanor command, into _build/cli/atanor (cli.md)
 mise run test:cluster    # properties and tests on peer nodes (about 2 minutes; needs epmd)
 mise run check:fast      # warnings as errors, formatting and README markers (offline, what pre-push runs)
 mise run check:static    # full static gate without tests (compile, format, clippy, deny, audit, elixir, links, readme, workflows)
-mise run check:clippy    # cargo clippy --all-targets -- -D warnings on native/atanor_wasm
-mise run check:deny      # cargo-deny advisories, licenses, bans and sources on native/atanor_wasm
+mise run check:clippy    # cargo clippy --all-targets -- -D warnings on native/atanor_wasm and sdk/rust/atanor-sdk
+mise run check:deny      # cargo-deny advisories, licenses, bans and sources on native/atanor_wasm and sdk/rust/atanor-sdk
 mise run check:audit     # Mix dependency vulnerability and Hex retirement audits (mix deps.audit, mix hex.audit)
 mise run check:elixir    # Credo --strict, Dialyzer and compile-connected xref cycle check
 mise run check:no-phoenix  # compile and run examples/hello-native, which has no Phoenix
 mise run docs:dashboard-screenshots  # regenerate docs/img (needs Playwright)
-mise run test:native     # Rust unit tests of the WASM library
+mise run test:native     # Rust unit tests of the WASM NIF and Rust SDK crates
 mise run test:coverage   # line coverage of lib/ and the Rust crate over all test runs; fails below 90% each (about 30 minutes)
 mise run build:wasm-fixtures  # rebuild the test guests in test/fixtures/wasm
 mise run bench:wasm      # WASM measurements
@@ -197,7 +197,7 @@ containers.
 test and dev environments (forced, so old warnings show), `mix format
 --check-formatted` and `cargo fmt --check` for each Rust crate
 (`mise run check:format`), `cargo clippy --all-targets -- -D warnings` on
-`native/atanor_wasm` (`mise run check:clippy`), `cargo-deny` (`mise run
+`native/atanor_wasm` and `sdk/rust/atanor-sdk` (`mise run check:clippy`), `cargo-deny` (`mise run
 check:deny`), `mix deps.audit` and `mix hex.audit` (`mise run check:audit`),
 Credo `--strict`, Dialyzer and compile-connected `xref` cycle checks (`mise run
 check:elixir`), the link and anchor check of the tracked Markdown files
