@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
-# Run the Rust unit tests of the WASM crate.
+# Run the Rust unit tests of the WASM NIF crate and Rust SDK crate.
 set -euo pipefail
-cd "$(dirname "$0")/../native/atanor_wasm"
-cargo test --release
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+
+(cd "$root/native/atanor_wasm" && cargo test --release)
+(cd "$root/sdk/rust/atanor-sdk" && cargo test --all-features)

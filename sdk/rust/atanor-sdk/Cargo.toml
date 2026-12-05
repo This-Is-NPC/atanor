@@ -1,0 +1,56 @@
+[package]
+name = "atanor-sdk"
+version = "0.2.0"
+license = "MIT"
+edition = "2021"
+publish = false
+description = "Ergonomic Rust SDK for Atanor WebAssembly workers (WIT 0.2.0)"
+
+[features]
+default = ["json"]
+json = ["dep:serde", "dep:serde_json"]
+sql = ["dep:wit-bindgen"]
+feed = ["sql"]
+jobs = ["sql"]
+alarms = ["dep:wit-bindgen"]
+sockets = ["dep:wit-bindgen"]
+secrets = ["dep:wit-bindgen"]
+call = ["dep:wit-bindgen"]
+outbound = []
+route-key = ["dep:wit-bindgen"]
+tcp = ["dep:wit-bindgen"]
+full = [
+    "json",
+    "sql",
+    "feed",
+    "jobs",
+    "alarms",
+    "sockets",
+    "secrets",
+    "call",
+    "outbound",
+    "route-key",
+    "tcp",
+]
+
+[dependencies]
+wasi = "0.14"
+wit-bindgen = { version = "0.51", optional = true }
+serde = { version = "1", optional = true }
+serde_json = { version = "1", optional = true }
+
+[dev-dependencies]
+serde = { version = "1", features = ["derive"] }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+missing_safety_doc = "deny"
+multiple_unsafe_ops_per_block = "deny"
+unnecessary_safety_comment = "deny"
+allow_attributes_without_reason = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
