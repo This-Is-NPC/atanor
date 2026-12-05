@@ -347,4 +347,168 @@ defmodule Atanor.ManifestTest do
       end
     end
   end
+
+  describe "bindings.feed and WASM route_key" do
+    @wasm_base %{
+      "manifest_version" => 1,
+      "name" => "w",
+      "kind" => "wasm",
+      "component" => "w.wasm",
+      "bindings" => %{
+        "cells" => %{
+          "notes" => %{"migrations" => []},
+          "events" => %{"migrations" => [], "partitions" => 4}
+        }
+      }
+    }
+
+    test "parses bindings.feed and leaves it out of canonical JSON when false" do
+      assert {:ok, plain} = Manifest.parse(@wasm_base)
+      refute plain.feed
+      refute Manifest.canonical_json(plain) =~ ~s("feed")
+
+      assert {:ok, with_feed} = Manifest.parse(put_in(@wasm_base, ["bindings", "feed"], true))
+      assert with_feed.feed
+      assert Manifest.canonical_json(with_feed) =~ ~s("feed":true)
+      assert {:ok, ^with_feed} = with_feed |> Manifest.to_map() |> Manifest.parse()
+
+      invalid(put_in(@wasm_base, ["bindings", "feed"], "yes"), ["bindings", "feed"])
+    end
+
+    test "parses declarative route_key variants and round trips through to_map" do
+      cases = [
+        %{
+          "namespace" => "notes",
+          "from" => %{"path_segment" => 1}
+        },
+        %{
+          "namespace" => "notes",
+          "from" => %{"query" => "tenant"},
+          "consistency" => %{"bounded_ms" => 5_000}
+        },
+        %{
+          "namespace" => "notes",
+          "from" => %{"header" => "x-tenant"},
+          "consistency" => %{"bounded_ms" => 2_500, "methods" => ["GET", "HEAD"]}
+        },
+        %{
+          "namespace" => "notes",
+          "from" => %{"static" => "singleton"},
+          "consistency" => "strong"
+        },
+        %{
+          "namespace" => "events",
+          "from" => %{"path_segment" => 1},
+          "partition_from" => %{"header" => "x-partition"}
+        }
+      ]
+
+      for rk <- cases do
+        assert {:ok, m} = Manifest.parse(Map.put(@wasm_base, "route_key", rk))
+        assert {:declarative, _} = m.route_key
+        assert {:ok, ^m} = m |> Manifest.to_map() |> Jason.encode!() |> Jason.decode!() |> Manifest.parse()
+      end
+
+      assert {:ok, plain} = Manifest.parse(@wasm_base)
+      assert plain.route_key == nil
+      refute Manifest.canonical_json(plain) =~ "route_key"
+    end
+
+    test "parses wasm route_key shorthand and limits object" do
+      assert {:ok, short} = Manifest.parse(Map.put(@wasm_base, "route_key", "wasm"))
+      assert short.route_key == {:wasm, %{}}
+      assert Manifest.to_map(short)["route_key"] == "wasm"
+      assert {:ok, ^short} = short |> Manifest.to_map() |> Manifest.parse()
+
+      with_limits = %{"wasm" => true, "timeout_ms" => 50, "cpu_ms" => 5, "fuel" => 500_000}
+      assert {:ok, custom} = Manifest.parse(Map.put(@wasm_base, "route_key", with_limits))
+      assert custom.route_key == {:wasm, %{timeout_ms: 50, cpu_ms: 5, fuel: 500_000}}
+      assert {:ok, ^custom} = custom |> Manifest.to_map() |> Manifest.parse()
+    end
+
+    test "rejects invalid route_key definitions" do
+      # Native workers use Elixir route_key/2, not manifest route_key.
+      invalid(Map.put(@full, "route_key", "wasm"), ["route_key"])
+
+      # Invalid shapes and wasm limits.
+      invalid(Map.put(@wasm_base, "route_key", 123), ["route_key"])
+      invalid(Map.put(@wasm_base, "route_key", %{"wasm" => false}), ["route_key", "wasm"])
+      invalid(Map.put(@wasm_base, "route_key", %{"wasm" => true, "cpu_ms" => 0}), ["route_key", "cpu_ms"])
+      invalid(Map.put(@wasm_base, "route_key", %{"wasm" => true, "extra" => 1}), ["route_key"])
+
+      # Namespace grant and partition rules.
+      invalid(
+        Map.put(@wasm_base, "route_key", %{"namespace" => "ungranted", "from" => %{"path_segment" => 0}}),
+        ["route_key", "namespace"]
+      )
+
+      invalid(
+        Map.put(@wasm_base, "route_key", %{"namespace" => "events", "from" => %{"path_segment" => 0}}),
+        ["route_key", "partition_from"]
+      )
+
+      invalid(
+        Map.put(@wasm_base, "route_key", %{
+          "namespace" => "notes",
+          "from" => %{"path_segment" => 0},
+          "partition_from" => %{"header" => "x-p"}
+        }),
+        ["route_key", "partition_from"]
+      )
+
+      # Extractor validation.
+      invalid(
+        Map.put(@wasm_base, "route_key", %{"namespace" => "notes", "from" => %{"path_segment" => -1}}),
+        ["route_key", "from", "path_segment"]
+      )
+
+      invalid(
+        Map.put(@wasm_base, "route_key", %{"namespace" => "notes", "from" => %{"query" => ""}}),
+        ["route_key", "from", "query"]
+      )
+
+      invalid(
+        Map.put(@wasm_base, "route_key", %{"namespace" => "notes", "from" => %{"header" => "X-Bad"}}),
+        ["route_key", "from", "header"]
+      )
+
+      invalid(
+        Map.put(@wasm_base, "route_key", %{"namespace" => "notes", "from" => %{"static" => ""}}),
+        ["route_key", "from", "static"]
+      )
+
+      invalid(
+        Map.put(@wasm_base, "route_key", %{"namespace" => "notes", "from" => %{}}),
+        ["route_key", "from"]
+      )
+
+      # Consistency validation.
+      invalid(
+        Map.put(@wasm_base, "route_key", %{
+          "namespace" => "notes",
+          "from" => %{"path_segment" => 0},
+          "consistency" => %{"bounded_ms" => 0}
+        }),
+        ["route_key", "consistency", "bounded_ms"]
+      )
+
+      invalid(
+        Map.put(@wasm_base, "route_key", %{
+          "namespace" => "notes",
+          "from" => %{"path_segment" => 0},
+          "consistency" => %{"bounded_ms" => 100, "methods" => []}
+        }),
+        ["route_key", "consistency", "methods"]
+      )
+
+      invalid(
+        Map.put(@wasm_base, "route_key", %{
+          "namespace" => "notes",
+          "from" => %{"path_segment" => 0},
+          "consistency" => "eventual"
+        }),
+        ["route_key", "consistency"]
+      )
+    end
+  end
 end

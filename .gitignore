@@ -8,6 +8,7 @@ erl_crash.dump
 !/priv/.gitkeep
 /test/fixtures/guests/target
 /test/fixtures/guests/wit/deps
+/test/fixtures/guests/wit-v2/deps
 /lab/results
 /cluster/secrets
 /cover

@@ -452,4 +452,93 @@ defmodule Atanor.Cluster.RoutingTest do
       assert result == {:error, {:unavailable, :owner_unreachable}}
     end
   end
+
+  describe "WASM workers with route_key" do
+    setup do
+      c = start_cluster(workers: [])
+      wasm_dir = Path.expand("../fixtures/wasm", __DIR__)
+
+      declarative =
+        Manifests.wasm("wdecl", "cell_v2",
+          cells: %{"decl" => Manifests.notes_migrations()},
+          routes: [{"127.0.0.1", "/wdecl"}],
+          route_key: %{"namespace" => "decl", "from" => %{"path_segment" => 1}}
+        )
+
+      wasm_rk =
+        Manifests.wasm("wwasm", "routed_v2",
+          cells: %{"notes" => Manifests.notes_migrations()},
+          routes: [{"127.0.0.1", "/wwasm"}],
+          route_key: "wasm"
+        )
+
+      assert {:ok, _} = Cluster.deploy(c, declarative, wasm_dir)
+      assert {:ok, _} = Cluster.deploy(c, wasm_rk, wasm_dir)
+      %{cluster: c}
+    end
+
+    test "declarative route_key dispatches WASM requests directly to the cell owner", %{cluster: c} do
+      for {via, i} <- Enum.with_index(Cluster.names(c), 1) do
+        {:ok, resp} =
+          request(c, via, :post, "/wdecl/alpha",
+            body: "INSERT INTO notes (body) VALUES ('m#{i}')",
+            headers: [{"x-op", "execute"}, {"x-ns", "decl"}, {"x-key", "alpha"}]
+          )
+
+        assert resp.status == 200
+      end
+
+      {:ok, owner} = owner(c, :n1, "decl", "alpha")
+
+      forwarded = await_events(c, [:atanor, :forward], &(&1.cell == {"decl", "alpha"}))
+      assert forwarded != []
+      assert Enum.all?(forwarded, &(&1.meta.target == owner and &1.meta.result == :ok))
+
+      ran = events(c, [:atanor, :call], &(&1.cell == {"decl", "alpha"}))
+      assert length(ran) == 3
+      assert Enum.all?(ran, &(&1.meta.node == owner))
+      assert Enum.any?(ran, & &1.meta.forwarded)
+
+      {:ok, read} =
+        request(c, :n2, :post, "/wdecl/alpha",
+          body: "SELECT count(*) FROM notes",
+          headers: [{"x-op", "query-strong"}, {"x-ns", "decl"}, {"x-key", "alpha"}]
+        )
+
+      assert read.status == 200
+      assert read.body == "[count(*)] 3"
+    end
+
+    test "pure WASM route-key@0.2.0 dispatches requests directly to the cell owner", %{cluster: c} do
+      for {via, i} <- Enum.with_index(Cluster.names(c), 1) do
+        {:ok, resp} =
+          request(c, via, :post, "/wwasm/beta",
+            body: "INSERT INTO notes (body) VALUES ('w#{i}')",
+            headers: [{"x-op", "execute"}]
+          )
+
+        assert resp.status == 200
+      end
+
+      {:ok, owner} = owner(c, :n1, "notes", "beta")
+
+      forwarded = await_events(c, [:atanor, :forward], &(&1.cell == {"notes", "beta"}))
+      assert forwarded != []
+      assert Enum.all?(forwarded, &(&1.meta.target == owner and &1.meta.result == :ok))
+
+      ran = events(c, [:atanor, :call], &(&1.cell == {"notes", "beta"}))
+      assert length(ran) == 3
+      assert Enum.all?(ran, &(&1.meta.node == owner))
+      assert Enum.any?(ran, & &1.meta.forwarded)
+
+      {:ok, read} =
+        request(c, :n3, :post, "/wwasm/beta",
+          body: "SELECT count(*) FROM notes",
+          headers: [{"x-op", "query-strong"}]
+        )
+
+      assert read.status == 200
+      assert read.body == "[count(*)] 3"
+    end
+  end
 end
