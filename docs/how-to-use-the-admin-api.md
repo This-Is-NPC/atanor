@@ -549,6 +549,40 @@ Every write is logged and emits `[:atanor, :admin, :action]`.
     `[:atanor, :admin, :action]` with `action: :reconcile_alarms`. See
     [how-to-operate-atanor.md](how-to-operate-atanor.md#restore-from-a-copy-of-a-live-bucket).
 
+16. Reshard a partitioned namespace online (`n -> 2n`) and inspect partition
+    epochs. All endpoints need `cluster:admin`, and every write endpoint writes
+    to the audit log (`GET /audit`) and emits `[:atanor, :admin, :action]`.
+
+    - `GET /partitions/<namespace>` returns the active epoch, partition count,
+      write-fence state, and any pending reshard (404 `not_partitioned` for an
+      unpartitioned namespace).
+    - `POST /partitions/<namespace>/reshard` starts an online `n -> 2n` reshard
+      and answers 202 with the reshard record (`id`, `state`, `phase`,
+      `from_epoch`, `to_epoch`, `from_partitions`, `to_partitions`). Optional
+      JSON fields: `"prune"` (list of `{"table": ..., "key_column": ...}`),
+      `"job_key"` (`"payload"` or `{"json": "<field>"}`), `"alarm_key"`
+      (`"payload"` or `{"json": "<field>"}`), `"timeout_ms"`, `"lease_ms"`.
+      Returns 409 `already_running` if a reshard is already in progress, or 409
+      `max_partitions_exceeded` when `2n > 1024`.
+    - `GET /reshards` lists recent reshards (`?limit=`); `GET /reshards/<id>`
+      returns one reshard record with its per-shard progress and conservation
+      summary.
+    - `POST /reshards/<id>/resume` resumes a stalled or interrupted reshard
+      idempotently (202 while running, 200 if already `done`).
+    - `POST /reshards/<id>/cancel` aborts a reshard before its epoch flip and
+      lifts the write fence (409 `invalid_state` after the flip).
+
+    ```sh
+    curl -s -X POST -H "authorization: Bearer $ADMIN_TOKEN" -H "content-type: application/json" \
+      -d '{"prune":[{"table":"log","key_column":"pk"}],"job_key":"payload","alarm_key":"payload"}' \
+      localhost:4001/partitions/events/reshard
+    curl -s -H "authorization: Bearer $ADMIN_TOKEN" localhost:4001/partitions/events
+    curl -s -H "authorization: Bearer $ADMIN_TOKEN" localhost:4001/reshards/<id>
+    ```
+
+    See [how-to-partition-a-cell.md](how-to-partition-a-cell.md) and
+    `atanor reshard` in [cli.md](cli.md).
+
 ## Troubleshooting
 
 - **401 with the right token.** The header must be exactly `authorization:

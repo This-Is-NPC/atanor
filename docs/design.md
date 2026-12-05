@@ -133,12 +133,29 @@ Limits: see known-limitations.md. Telemetry: [telemetry.md](telemetry.md).
 ### 4.2 Partitioned cells
 
 A namespace with `"partitions": n` (2 to 1024) in its cell binding maps each logical
-cell to `n` physical cells. Partition `i` is `{namespace, "<i>.<key>"}`. The index is
-the first 8 bytes of the SHA-256 of the partition key, as an unsigned big-endian
-integer, modulo `n`. Only physical keys are valid in such a namespace. A native
-`route_key/2` may return `{:cell, ns, key, partition_key}`. `n` is fixed while data
-exists; activation refuses a change with HTTP 409. Transactions stay in one physical
-cell. Limits: see known-limitations.md.
+cell to `n` physical cells, versioned by partition epoch (`meta/partitions/<namespace>`).
+At epoch 0 (the default when no epoch record exists), partition `i` is
+`{namespace, "<i>.<key>"}`. At epoch `e >= 1`, partition `i` is
+`{namespace, "e<e>-p<i>.<key>"}`, guaranteeing fresh non-colliding Alambique cell ids.
+The index is the first 8 bytes of the SHA-256 of the partition key, as an unsigned
+big-endian integer, modulo `n`. Only physical keys of the active epoch are writable;
+invalid keys return `{:partition_required, namespace}`, and keys of a fenced, pending,
+or retired epoch return retryable `{:unavailable, :fenced}` (HTTP 503). A native
+`route_key/2` may return `{:cell, ns, key, partition_key}`. Transactions stay in one
+physical cell.
+
+Namespaces scale online by deterministic doubling (`n -> 2n`, up to 1024) through
+`Atanor.Sweeps.Reshard`: Phase 1 writes a CAS fence and pending epoch in
+`meta/partitions/<namespace>`, broadcasts the fence to cluster peers, and flushes every
+source shard with `Alambique.hibernate/3`; Phase 2 clones each source shard `i` into
+child shards `{i, i + n}` at epoch `e + 1` via `Alambique.clone/4`, prunes configured
+tables and splits `_atanor_jobs`, `_atanor_cron`, and `_atanor_alarms` across the two
+children, writes target `alarms/` index entries, and verifies conservation; Phase 3
+cleans up source `alarms/` index entries, atomically CAS-flips
+`meta/partitions/<namespace>` to epoch `e + 1` with the fence cleared, and broadcasts
+the new layout to peers. Checkpoints in `reshards/<id>` make the sweep resumable across
+coordinator crashes and store partitions. Activation refuses arbitrary manifest count
+changes with HTTP 409. Limits: see known-limitations.md.
 Guide: [how-to-partition-a-cell.md](how-to-partition-a-cell.md).
 
 ### 4.3 Limits on cell calls and their errors
@@ -193,6 +210,8 @@ Atanor keeps its metadata in the `Alambique.Store` behind `store:`, under the op
 | `<prefix>/workers/<name>/head` | the head: active id, previous ids, revision; replaced with `If-Match` |
 | `<prefix>/alarms/<minute>/<at_ms>/<shard>/<worker>/<cell-id>` | alarm and job index entries, empty objects (§7.4) |
 | `<prefix>/meta/alarms/shards` | the alarm shard count, written on the first start |
+| `<prefix>/meta/partitions/<namespace>` | active partition epoch, count, write fence, and pending reshard state, updated with `If-Match` (§4.2) |
+| `<prefix>/reshards/<id>` | resumable checkpoint and conservation summary of one online partition reshard (§4.2) |
 | `<prefix>/operations/<id>` | one bulk-operation record and cursor (§15.6) |
 | `<prefix>/crashes/<node>/<id>` | one crash report (§17.2) |
 | `<prefix>/rehearsals/<id>` | one migration rehearsal record and report (§17.3) |
