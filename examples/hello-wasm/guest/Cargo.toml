@@ -9,7 +9,7 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
-wasi = "0.14"
+atanor-sdk = { path = "../../../sdk/rust/atanor-sdk", default-features = false }
 
 [profile.release]
 opt-level = "s"
