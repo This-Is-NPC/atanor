@@ -9,6 +9,7 @@ defmodule Atanor.Jobs.Drain do
 
   alias Atanor.{Jobs, Registry}
 
+  @spec child_spec(Atanor.Config.t()) :: Supervisor.child_spec()
   def child_spec(config) do
     %{
       id: __MODULE__,
@@ -18,6 +19,7 @@ defmodule Atanor.Jobs.Drain do
     }
   end
 
+  @spec name(atom) :: atom
   def name(instance), do: Module.concat(instance, JobsDrain)
 
   @impl true
@@ -32,6 +34,7 @@ defmodule Atanor.Jobs.Drain do
 
   @doc false
   # Shared with `Atanor.Drain`, which runs it first when a drain is asked for.
+  @spec run(Atanor.Config.t()) :: :ok
   def run(config) do
     # A job that finishes now must not start the next one of its cell.
     try do
