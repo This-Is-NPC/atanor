@@ -28,7 +28,7 @@ defmodule Atanor.Sweeps.Manager do
   require Logger
 
   alias Atanor.{Store, Sweeps}
-  alias Atanor.Sweeps.{Driver, Supervisor, Undo}
+  alias Atanor.Sweeps.{Driver, Reshard, Supervisor, Undo}
 
   @spec child_spec(map) :: Elixir.Supervisor.child_spec()
   def child_spec(config) do
@@ -65,6 +65,7 @@ defmodule Atanor.Sweeps.Manager do
     state = %{state | drivers: alive}
 
     known = for {key, {op, expires}} <- state.terminal, expires > now, into: %{}, do: {key, op}
+    _ = Reshard.poll(instance)
 
     case Sweeps.list(instance, nil, state.config.sweeps.max_records, known) do
       {:ok, operations} ->
