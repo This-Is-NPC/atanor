@@ -1,0 +1,40 @@
+# cargo-deny, run by scripts/check-deny on the NIF crate.
+
+[graph]
+all-features = true
+
+[advisories]
+yanked = "deny"
+unmaintained = "all"
+
+[licenses]
+# The licences of the dependency tree.
+allow = [
+  "MIT",
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-3-Clause",
+  "ISC",
+  "Unicode-3.0",
+  "Zlib",
+]
+confidence-threshold = 0.9
+
+[bans]
+multiple-versions = "deny"
+wildcards = "deny"
+allow-wildcard-paths = true
+skip = [
+  # Transitive split between sha2/cranelift-codegen (0.2) and chacha20/rand (0.3).
+  { crate = "cpufeatures@0.2.17", reason = "pinned by sha2 0.10 / cranelift-codegen" },
+  # Transitive split between gimli (0.16) and cranelift-codegen/indexmap (0.17).
+  { crate = "hashbrown@0.16.1", reason = "pinned by gimli 0.33 inside wasmtime" },
+  # Transitive split between rustler_codegen/tracing-attributes (2) and async-trait (3).
+  { crate = "syn@2.0.119", reason = "pinned by rustler_codegen 0.38 and tracing-attributes" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

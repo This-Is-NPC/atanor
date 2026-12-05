@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# cargo-deny (advisories, licenses, bans, sources; native/atanor_wasm/deny.toml)
+# on the NIF crate.
+set -euo pipefail
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$root/native/atanor_wasm"
+
+cargo deny --manifest-path Cargo.toml check
