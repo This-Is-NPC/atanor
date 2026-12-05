@@ -47,7 +47,10 @@ in step 6.
    makes up, such as `{:error, :timeout}` for a slow web service: it counts as an attempt, even when a
    cell call failed earlier in the same attempt.
 
-   A WASM job's errors all count as attempts. The limit is in [known limitations](known-limitations.md).
+   A WASM job using `atanor:worker/job-handler@0.2.0` returns `job-error.infra(message)` to
+   refund the attempt (infrastructure retry up to `jobs.infrastructure_timeout_ms`) or
+   `job-error.app(message)` to consume an attempt. Under `@0.1.0`, every guest error counts
+   as an attempt.
 
 2. Enqueue in the same transaction as the data. Use
    `Atanor.Jobs.enqueue/4` with the `Alambique.Tx` from `Env.transaction/4`:
@@ -110,7 +113,8 @@ in step 6.
    ```
 
 6. For WASM, declare `"jobs": true`, import `atanor:cell/jobs@0.1.0` and
-   export `atanor:worker/job-handler@0.1.0`. `enqueue` is the direct call;
+   export `atanor:worker/job-handler@0.2.0` (recommended, with `app` vs `infra`
+   errors) or `atanor:worker/job-handler@0.1.0`. `enqueue` is the direct call;
    `enqueue-batch` takes `sql` statements and the job in one transaction. See
    [how-to-write-a-wasm-worker.md](how-to-write-a-wasm-worker.md).
 

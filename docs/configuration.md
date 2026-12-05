@@ -494,12 +494,15 @@ by default).
 
 ## WASM engine
 
-`wasm: [max_batch_bytes: ..., max_cell_message_bytes: ...]` caps what a guest
-can make the node hold: the total size of the results of one `batch` (default
-64 MiB) and the size of one `send-to-cell` message (default 1 MiB). Both are
-positive integers in bytes; see
-[design §4.3](design.md#43-limits-on-cell-calls-and-their-errors). Native workers
-are not limited by them.
+`wasm: [max_batch_bytes: ..., max_cell_message_bytes: ..., route_key_timeout_ms: ..., route_key_cpu_ms: ..., route_key_fuel: ...]`
+caps what a guest can make the node hold or spend during ingress routing:
+- `max_batch_bytes` (default 64 MiB): total size of the results of one `batch`.
+- `max_cell_message_bytes` (default 1 MiB): size of one `send-to-cell` message.
+- `route_key_timeout_ms` (default 100), `route_key_cpu_ms` (default 10), `route_key_fuel` (default 10,000,000): ceilings for opt-in pure WASM `route-key` (`atanor:worker/route-key@0.2.0`) calls executed on ingress before dispatch; a manifest's `route_key` limits may lower them further.
+
+All are positive integers; see
+[design §4.3](design.md#43-limits-on-cell-calls-and-their-errors) and
+[design §7.2](design.md#72-routing-keys-and-dispatch). Native workers are not limited by them.
 
 The node settings of the WASM engine (threads, calls in flight, queue, CPU limit) are in the
 `:atanor, :wasm` application environment, documented in `Atanor.Wasm`. `threads` defaults to the
