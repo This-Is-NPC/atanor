@@ -302,7 +302,10 @@ in memory, see [cell-cost.md](cell-cost.md).
   `socket-handler`). The manifest has `"alarms": true` (or `"sockets": true`)
   but the component does not export the handler. Export it, or remove the
   grant.
-- **`{:unsupported_for_wasm, :tcp}`.** WASM workers cannot serve raw TCP.
+- **`:wasm_tcp_disabled`** or **`{:unsupported_for_wasm, :ranch}`.** WASM TCP
+  listeners require `wasm: [tcp: true]` (`ATANOR_WASM_TCP=true`) on the node
+  and use ThousandIsland with `atanor:worker/tcp-handler@0.2.0`; Ranch
+  listeners are native-only ([how-to-serve-tcp.md](how-to-serve-tcp.md#serve-tcp-from-a-wasm-worker-opt-in)).
 - **`{:unsupported_import, name}`.** The component imports an interface this
   node does not provide, such as an `atanor` interface of another version.
 - **`{:invalid_component, message}`.** The file is not a component (a core
