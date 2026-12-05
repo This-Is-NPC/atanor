@@ -184,6 +184,71 @@ defmodule Atanor.Env do
   def transaction(env, {ns, _} = address, fun, opts \\ []),
     do: with_writable_cell(env, ns, &Cell.transaction(&1, address, fun, opts))
 
+  @doc false
+  @spec check_cell(t, Cell.address(), :read | :write) :: :ok | not_granted | {:error, :read_only}
+  def check_cell(%__MODULE__{} = env, {ns, _}, :read), do: cell_granted(env, ns)
+
+  def check_cell(%__MODULE__{} = env, {ns, _}, :write) do
+    with :ok <- cell_granted(env, ns), do: writable(env)
+  end
+
+  if Code.ensure_loaded?(Ecto) and Code.ensure_loaded?(Alambique.Ecto) do
+    @doc """
+    Runs an `Ecto.Query` on a cell via `Atanor.Ecto.all/3`, routing through
+    `query/5`. Compiled only when `:ecto` is present.
+    """
+    @spec all(t, Cell.address(), Ecto.Queryable.t(), keyword) :: {:ok, [term]} | {:error, term}
+    def all(%__MODULE__{} = env, address, queryable, opts \\ []),
+      do: Atanor.Ecto.all({env, address}, queryable, opts)
+
+    @doc """
+    Runs an `Ecto.Query` expecting at most one row on a cell via
+    `Atanor.Ecto.one/3`, routing through `query/5`. Compiled only when `:ecto`
+    is present.
+    """
+    @spec one(t, Cell.address(), Ecto.Queryable.t(), keyword) :: {:ok, term} | {:error, term}
+    def one(%__MODULE__{} = env, address, queryable, opts \\ []),
+      do: Atanor.Ecto.one({env, address}, queryable, opts)
+
+    @doc """
+    Fetches a schema struct by primary key from a cell via `Atanor.Ecto.get/4`,
+    routing through `query/5`. Compiled only when `:ecto` is present.
+    """
+    @spec get(t, Cell.address(), module, term, keyword) ::
+            {:ok, Ecto.Schema.t() | nil} | {:error, term}
+    def get(%__MODULE__{} = env, address, schema, id, opts \\ []),
+      do: Atanor.Ecto.get({env, address}, schema, id, opts)
+
+    @doc """
+    Inserts a schema struct or changeset into a cell via
+    `Atanor.Ecto.insert/3`, routing through `execute/5`. Compiled only when
+    `:ecto` is present.
+    """
+    @spec insert(t, Cell.address(), Ecto.Schema.t() | Ecto.Changeset.t(), keyword) ::
+            {:ok, Ecto.Schema.t()} | {:error, term}
+    def insert(%__MODULE__{} = env, address, struct_or_changeset, opts \\ []),
+      do: Atanor.Ecto.insert({env, address}, struct_or_changeset, opts)
+
+    @doc """
+    Updates a record in a cell from a changeset via `Atanor.Ecto.update/3`,
+    routing through `execute/5`. Compiled only when `:ecto` is present.
+    """
+    @spec update(t, Cell.address(), Ecto.Changeset.t(), keyword) ::
+            {:ok, Ecto.Schema.t()} | {:error, term}
+    def update(%__MODULE__{} = env, address, changeset, opts \\ []),
+      do: Atanor.Ecto.update({env, address}, changeset, opts)
+
+    @doc """
+    Deletes a schema struct or changeset from a cell via
+    `Atanor.Ecto.delete/3`, routing through `execute/5`. Compiled only when
+    `:ecto` is present.
+    """
+    @spec delete(t, Cell.address(), Ecto.Schema.t() | Ecto.Changeset.t(), keyword) ::
+            {:ok, Ecto.Schema.t()} | {:error, term}
+    def delete(%__MODULE__{} = env, address, struct_or_changeset, opts \\ []),
+      do: Atanor.Ecto.delete({env, address}, struct_or_changeset, opts)
+  end
+
   @doc """
   Reads up to `limit` feed objects after `position` (one object can carry
   several row changes) (design §16). `nil` starts at the oldest retained
