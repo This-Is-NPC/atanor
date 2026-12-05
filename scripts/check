@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # The gate CI runs on a pull request, for a run on this machine: warnings are
-# errors, the formatting is clean, the docs links resolve and the quick suite
-# passes. Safe to rerun.
+# errors, formatting, clippy, cargo-deny, Mix audits, Credo/Dialyzer/xref,
+# docs links, README markers, workflow lint and the quick suite pass. Safe to rerun.
+#   ATANOR_CHECK_TESTS=0     skip the default suite (`mise run check:static`)
 #   ATANOR_CHECK_CLUSTER=1   also run the cluster tests (mise run test:cluster)
 #   ATANOR_CHECK_COVERAGE=1  also run the coverage gate (mise run test:coverage, about 30 minutes)
 #
@@ -20,12 +21,24 @@ step() { printf '\n== %s\n' "$*"; }
 scripts/check-compile
 step "formatting"
 scripts/format-check
+step "cargo clippy"
+scripts/check-clippy
+step "cargo-deny"
+scripts/check-deny
+step "Mix dependency audit"
+scripts/check-audit
+step "Elixir static analysis"
+scripts/check-elixir-static
 step "docs links"
 scripts/link-check
 step "README markers"
 scripts/readme-check
-step "quick suite"
-mise run test
+step "workflows"
+actionlint
+if [[ ${ATANOR_CHECK_TESTS:-1} != 0 ]]; then
+  step "quick suite"
+  mise run test
+fi
 if [[ ${ATANOR_CHECK_CLUSTER:-0} == 1 ]]; then
   step "cluster suite"
   mise run test:cluster
