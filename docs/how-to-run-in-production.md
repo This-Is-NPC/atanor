@@ -14,7 +14,7 @@ HAProxy and Docker.
 | --- | --- | --- |
 | 4000 | The ingress: your workers over HTTP and WebSocket. Plain HTTP, no TLS. | The load balancer, and so the internet. |
 | 4001 | The admin API: health, deploys, tokens, drains. Plain HTTP, bearer token. | The load balancer's health checks and your operators, never the internet. |
-| 4002 | The dashboard, read-only, when `ATANOR_DASHBOARD_TOKEN` is set. | Loopback or an operator network. |
+| 4002 | The dashboard, read-only by default (opt-in audited actions with `ATANOR_DASHBOARD_ACTIONS`), when `ATANOR_DASHBOARD_TOKEN` is set. | Loopback or an operator network. |
 | 4369 and 9100 to 9110 | Erlang distribution between nodes: `epmd` and the node ports. | The other nodes only. |
 | TCP ports of your manifests | Raw TCP, or TLS terminated by the node. | As your workers need. |
 

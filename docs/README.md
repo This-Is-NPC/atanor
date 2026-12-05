@@ -17,7 +17,7 @@ for background, never as a step.
 | [how-to-use-websockets.md](how-to-use-websockets.md) | How do I accept WebSockets and push to the sockets attached to a cell? |
 | [how-to-share-ephemeral-messages.md](how-to-share-ephemeral-messages.md) | How do I send cursors, presence and signals to every socket of a cell, on any node, without writing to the cell or calling its owner? |
 | [how-to-use-alarms.md](how-to-use-alarms.md) | How do I run code in a cell at a later time? |
-| [how-to-follow-cell-changes.md](how-to-follow-cell-changes.md) | How does a native worker read or follow the change feed of a granted namespace without waking its cells? |
+| [how-to-follow-cell-changes.md](how-to-follow-cell-changes.md) | How does a worker read or follow the change feed of a granted namespace without waking its cells? |
 | [how-to-use-jobs.md](how-to-use-jobs.md) | How do I run work later in a cell, retry it, and make its effects idempotent? |
 | [how-to-run-a-bulk-operation.md](how-to-run-a-bulk-operation.md) | How do I run the same job across many cells, throttled, guarded and resumable, and see what it changed? |
 | [how-to-protect-a-route-with-oidc.md](how-to-protect-a-route-with-oidc.md) | How do I require a valid OIDC access token on a route, with any provider, and read its claims in the worker? |
@@ -29,13 +29,13 @@ for background, never as a step.
 | [how-to-run-a-cluster.md](how-to-run-a-cluster.md) | How do I run Atanor on several nodes, see requests follow their cells, see what a node failure does (and how fast its cells move), tune the failure detector and takeover, stop a node without errors and tell Atanor that a node is gone? |
 | [how-to-place-hot-cells.md](how-to-place-hot-cells.md) | How do I let a very busy cell move to a less loaded or a dedicated node by itself, see why it did or did not, and tune it so that it does not keep moving? |
 | [how-to-read-from-replicas.md](how-to-read-from-replicas.md) | How do I serve the reads of a very busy cell on every node, accepting data a little old, from a replica, and let the cell get its replicas by itself? When can a read be old after a change of owner, and how do I read my own writes? |
-| [how-to-partition-a-cell.md](how-to-partition-a-cell.md) | How do I spread a very busy cell over several partitions that have a writer each, route requests to the right one, and read across them? |
+| [how-to-partition-a-cell.md](how-to-partition-a-cell.md) | How do I spread a very busy cell over several partitions that have a writer each, route requests to the right one, read across them, and reshard online? |
 | [how-to-run-in-production.md](how-to-run-in-production.md) | How do I put nodes behind a load balancer with TLS, keep the distribution traffic on a private network, and protect the bucket, the cookie and the tokens? |
 | [how-to-replace-a-node.md](how-to-replace-a-node.md) | How do I start a new node next to a running one, drain the old one, and shut it down without losing a write, and what do clients see meanwhile? |
 | [how-to-operate-atanor.md](how-to-operate-atanor.md) | What do I monitor and alert on, how do I back up and restore the bucket (lose the node, the data directory or everything), upgrade a node, and handle an open store breaker, a full disk, 503 `overloaded` and slow wakes? |
 | [cell-cost.md](cell-cost.md) | What does one request, and one awake cell, cost in CPU, memory, local disk and store trips? |
 | [how-to-use-the-admin-api.md](how-to-use-the-admin-api.md) | How do I see workers, deployments, routes, live cells and the state of the peers of my nodes, control jobs and bulk operations, say that a node is gone, and deploy with scoped tokens and an audit log? |
-| [how-to-open-the-dashboard.md](how-to-open-the-dashboard.md) | How do I open the read-only dashboard and see workers, deployments, routes, cells, alarms and metrics? |
+| [how-to-open-the-dashboard.md](how-to-open-the-dashboard.md) | How do I open the dashboard to inspect workers, deployments, routes, cells, alarms, jobs and metrics, and enable opt-in operational actions? |
 | [screens.md](screens.md) | What does each dashboard page show, and how do I move between them? |
 | [telemetry.md](telemetry.md) | Which telemetry events and native counters does Atanor emit? |
 | [known-limitations.md](known-limitations.md) | What does Atanor not do, or not do well yet, and what do I do about it? |

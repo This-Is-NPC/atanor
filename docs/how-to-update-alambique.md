@@ -71,7 +71,7 @@ on `:alambique` too. With the override both resolve to the pinned release.
    with warnings as errors: `mix compile --warnings-as-errors`. A function
    Atanor calls that Alambique removed shows up there as "is undefined or
    private". Add the new keys of the checked option groups to `@alambique_limits` in
-   `lib/atanor/config.ex`: Atanor refuses a key it does not list.
+   `lib/atanor/config/alambique_limits.ex`: Atanor refuses a key it does not list.
 
 5. Run the suites, in this order. All must pass:
 
@@ -91,8 +91,9 @@ on `:alambique` too. With the override both resolve to the pinned release.
 
 ## Options a new pin leaves alone
 
-The `registry` option is off and Atanor does not use `Alambique.peers/1`
-yet; it only checks the keys.
+The `registry` option is off unless configured; when enabled, `Atanor.Discovery`
+reads `Alambique.peers/1` to dial peers in the same group
+([design §8.16](design.md#816-discovery-through-the-store)).
 
 The memory (`awake: [cache_kib:, max_bytes:,
 max_pending:]`), snapshot, restore and feed options keep Alambique's

@@ -234,7 +234,7 @@ The hooks:
 
 `mise run local-check` is for manual use. It runs `mise run check` on a clean
 HEAD that is already pushed and posts a `local-check` commit status with `gh`.
-`master` no longer requires that status; CI does the gating. `--dry-run` prints
+CI does the gating; `master` does not require that status. `--dry-run` prints
 the API calls. It keeps the gate output in `_build/local-check.log` and, for a
 red gate, in `_build/local-check-failed-<UTC stamp>.log` (newest 10; set
 `ATANOR_LOCAL_CHECK_KEEP_FAILED=<n>` to change it).

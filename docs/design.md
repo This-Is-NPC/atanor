@@ -70,9 +70,12 @@ The module's MD5 must match the package, else `{:code_mismatch, expected, loaded
 ### 3.2 WASM workers
 
 A component implements `wasi:http/incoming-handler`, runs in Wasmtime behind
-`Atanor.Wasm`, and sees only the imports its bindings grant. `Atanor.Wasm.build/2`
-rejects at activation any import the manifest does not grant. Compiled components
-are cached in `<data_dir>/wasm/`, HMAC-SHA256 keyed by `<data_dir>/wasm.key`.
+`Atanor.Wasm`, and sees only the imports its bindings grant (WIT `0.2.0` and
+`0.1.0` interfaces under `wit/`). `Atanor.Wasm.build/2` rejects at activation
+any import the manifest does not grant. Rust guests use `atanor-sdk`
+(`sdk/rust/atanor-sdk`), whose Cargo feature flags keep generated component
+imports aligned with the manifest's grants. Compiled components are cached in
+`<data_dir>/wasm/`, HMAC-SHA256 keyed by `<data_dir>/wasm.key`.
 
 ### 3.3 What a manifest may grant
 
@@ -124,11 +127,21 @@ Denied forms are `{:cell, namespace}`, `{:secret, name}`, `{:http, host}`,
 
 A cell is addressed by `{namespace, key}`, with Alambique id `<namespace>.<key>`.
 A namespace belongs to one worker unless the operator shares it (§3.3). Migrations
-come from the manifest and run at wake, through `Atanor.Migrations.for_cell/2`.
-Workers that grant one namespace must list identical migrations, and a shrinking list
-is refused. A cell up to `:migration_window` versions ahead (default 1) is served.
-Activation migrates awake cells in the background; asleep cells migrate at wake.
-Limits: see known-limitations.md. Telemetry: [telemetry.md](telemetry.md).
+come from the manifest — inline SQL strings, external `.sql` file references
+(`{"file": "..."}`), or non-empty lists of both — and run at wake through
+`Atanor.Migrations.for_cell/2`. `Atanor.Package.from_project/3` validates relative
+`.sql` paths (no traversal or escaping symlinks) and inlines each file
+deterministically into the package's canonical `atanor.json` under
+`max_manifest_bytes`. Workers that grant one namespace must list identical
+migrations, and a shrinking list is refused. A cell up to `:migration_window`
+versions ahead (default 1) is served. Activation migrates awake cells in the
+background; asleep cells migrate at wake. When the optional `:ecto` dependency is
+present, native workers can also query and mutate cells with `Atanor.Ecto` (and
+`Atanor.Env` shortcuts `all/4`, `one/4`, `get/5`, `insert/4`, `update/4`,
+`delete/4`), backed by `Alambique.Ecto` and routed through `Atanor.Env` and
+`Atanor.Cell` so grants, bounded read-only checks, hot-cell counters, deadlines
+and takeover recovery apply unchanged. Limits: see known-limitations.md.
+Telemetry: [telemetry.md](telemetry.md).
 
 ### 4.2 Partitioned cells
 
@@ -225,7 +238,7 @@ Listings of worker heads page with `metadata.page_size` (1,000 by default).
 
 ### 5.1 Packages
 
-`Atanor.Package.build/2` makes deterministic bytes in Atanor's own format: the magic `"ATANORPKG1\n"`, then entries sorted by name, each `<<name_size::16, name, data_size::64, data>>`. Entries are `atanor.json` (canonical manifest, defaults filled in), then `module.md5` (native: hex MD5 of `module_info(:md5)`) or the file named by `component` (WASM). There are no timestamps, modes or owners.
+`Atanor.Package.build/2` makes deterministic bytes in Atanor's own format: the magic `"ATANORPKG1\n"`, then entries sorted by name, each `<<name_size::16, name, data_size::64, data>>`. Entries are `atanor.json` (canonical manifest, defaults filled in, with external `.sql` migration files inlined by `from_project/3`), then `module.md5` (native: hex MD5 of `module_info(:md5)`) or the file named by `component` (WASM). There are no timestamps, modes or owners.
 The package id is the SHA-256 (hex) of the bytes. `Package.parse/2` accepts only what `build/2` produces, and refuses an `atanor.json` over `max_manifest_bytes` (262,144) or a component over `max_component_bytes` (8,388,608) before decoding them.
 
 ### 5.2 Heads
@@ -242,7 +255,7 @@ Applying a head fetches the package, verifies its hash and activates it through 
 
 ### 5.4 Commands
 
-The `atanor` command (`Atanor.CLI`, [cli.md](cli.md)) is a client of the admin API (§10.2.1): `login`, `logout`, `deploy`, `activate`, `rollback`, `status`, `versions` and `token`. Deployers hold an admin URL and a scoped token, never bucket credentials. It is an escript that needs only Erlang and keeps its profiles in `$XDG_CONFIG_HOME/atanor/config.json` (mode 0600).
+The `atanor` command (`Atanor.CLI`, [cli.md](cli.md)) is a client of the admin API (§10.2.1): `login`, `logout`, `deploy`, `activate`, `rollback`, `status`, `versions`, `drain`, `alarms`, `reshard` and `token`. Deployers hold an admin URL and a scoped token, never bucket credentials. It is an escript that needs only Erlang and keeps its profiles in `$XDG_CONFIG_HOME/atanor/config.json` (mode 0600).
 `deploy --bucket s3://bucket/prefix` calls `Atanor.Deployments.Service.deploy/4`, the function the admin API calls, and needs no node; nodes apply the head at their next poll. It excludes `--url`, `--profile` and `--timeout`, and refuses native workers, since `Service.upload/5` checks that a node holds the module.
 `deploy` builds the package with `Atanor.Package.from_project/3`; a native package holds the MD5 read from the module's `.beam` file. The node checks the size limit, hash and manifest before it stores anything.
 **Guarantee D1.** A request resolves its deployment once, at ingress, and keeps it to the end, even when forwarded to another node. A switch affects only requests that start after the node applied it.
@@ -277,6 +290,7 @@ WebSockets run `ws_init(request, env)`, then `handle_ws/3`; attached sockets (`E
 `Env.set_alarm(env, {ns, key}, at_ms, payload)` gives a cell one alarm, replacing any earlier one; `cancel_alarm/2` removes it. Both need `alarms: true` and the namespace granted. The cell's `_atanor_alarms` row is authoritative.
 The store index holds one empty object per pending alarm, at `alarms/<minute>/<at_ms>/<shard>/<worker>/<cell-id>` (`minute` is `at_ms / 60000` padded to 10 digits, `at_ms` padded to 15, `shard` the cell id hash modulo 64). Each node lists it every `tick_ms` (1,000) and fires the shards it owns.
 Firing is at least once: the scheduler claims the row with a conditional update, then runs `handle_alarm({ns, key}, payload, env)` on the cell's owner, bounded by `timeout_ms` (30,000). A failed handler is retried with backoff (1 s, doubling to 60 s) up to `max_attempts` (5), so handlers must be idempotent. Jobs use the reserved row `@jobs` (§15.3).
+On cell wake, `Atanor.Jobs.Reconcile` inspects local SQLite and repairs missing `alarms/` index entries for `_atanor_alarms` rows already overdue beyond `alarms.timeout_ms` (both `@jobs` and `set_alarm`) or re-arms `@jobs` when active jobs or crons lack an armed row; healthy wakes make zero extra store trips. For cells that stay asleep after a live-bucket restore, `Atanor.Restore.reconcile_alarms/2` (`POST /alarms/reconcile`, `atanor alarms reconcile`) scans bucket cells offline and repairs missing `alarms/` index entries.
 
 ### 7.5 Bearer tokens on a route
 
@@ -382,7 +396,7 @@ A cell taken over early starts no job or alarm handler until the old lease has e
 
 HTTP, WebSocket and TCP connections end on the node the client reaches. Only the worker's callback goes to the owner. The ingress runs the listeners and TLS, HTTP parsing, body reading (413 limit), route match and deployment pin, the bearer token check (`Atanor.HTTP.authorize/4`, with claims in the `x-atanor-claims` header), response writing, the WebSocket process (`Atanor.HTTP.Socket`) and the TCP connection (`Atanor.TCP.Connection`).
 The owner runs `handle_request/2`, `ws_init/2`, each `handle_ws/3` (one call per frame) and `handle_tcp/3`. `handle_ws_local/3` runs in the socket process on the socket's node, with no cell access. `Env.send_to_cell/3` runs `handle_ws/3` with `{:cell_message, message}` once per attached socket on the owner. `Atanor.Channels.broadcast/2` sends one message per remote node.
-Plug and WASM workers run on the ingress node, so each of their cell calls pays one network hop. Use `handle_request/2` in a native worker for latency-sensitive paths. One cell still has one writer, on one node.
+Plug workers and WASM workers without `route_key` run on the ingress node, so each of their cell calls pays one network hop. Native workers with `route_key/2` and WASM workers with a manifest `route_key` (declarative or `atanor:worker/route-key@0.2.0`) run on the cell's owner unless the route key requests bounded consistency (§19.3). One cell still has one writer, on one node.
 
 ### 8.15 Placement of hot cells
 
@@ -413,7 +427,7 @@ Known limits are in [known-limitations.md](known-limitations.md).
 
 `Atanor.Admin` is a Bandit listener (option `admin:`); there is no listener without the option. Every request needs `Authorization: Bearer <token>`, compared in constant time.
 An open store breaker does not make the node unready: `/health/ready` and `/health/serving` ignore it, and `/health` and `/runtime` show it as `store` (including `first_failure` and `opened_by` when recorded). `Atanor.StoreLog` writes breaker changes (with `first_failure`/`opened_by` when present) and store failures (with `counted=true|false`) to the node log.
-Paths include `/health`, `/runtime`, `/deployments`, `/routes`, `/cells`, `/nodes`, `/jobs`, `/operations`, `/crashes`, `/rehearsals`, `/workers`, `/heads`, `/tokens` and `/audit`. Cluster-wide endpoints ask every node through `:erpc` with a 5 second timeout; a silent node shows `"status": "error"` and the response has `"partial": true`.
+Paths include `/health`, `/runtime`, `/deployments`, `/routes`, `/cells`, `/nodes`, `/jobs`, `/operations`, `/alarms/reconcile`, `/partitions/:ns/reshard`, `/reshards`, `/crashes`, `/rehearsals`, `/workers`, `/heads`, `/tokens` and `/audit`. Cluster-wide endpoints ask every node through `:erpc` with a 5 second timeout; a silent node shows `"status": "error"` and the response has `"partial": true`.
 [how-to-use-the-admin-api.md](how-to-use-the-admin-api.md) shows each endpoint.
 
 #### 10.2.1 Deploys, scoped tokens and the audit log
@@ -427,11 +441,12 @@ Deploy writes go through `Atanor.Deployments.Service` (`deploy/3`, `upload/5`). 
 
 ### 10.3 Dashboard
 
-A read-only Phoenix LiveDashboard with pages for workers, deployments, routes, cells, alarms and jobs, plus a Metrics page fed by `Atanor.Dashboard.Metrics` ([screens.md](screens.md)).
+A Phoenix LiveDashboard (read-only by default, with opt-in audited operational actions) with pages for workers, deployments, routes, cells, alarms and jobs, plus a Metrics page fed by `Atanor.Dashboard.Metrics` ([screens.md](screens.md)).
 
 * `phoenix`, `phoenix_live_view`, `phoenix_live_dashboard` and `telemetry_metrics` are optional. `Atanor.Config` rejects `dashboard:` when they are missing.
-* Option `dashboard: [token:, port:, ip:]`, port 4002 and loopback by default. The token is always required.
+* Option `dashboard: [token:, port:, ip:, actions:]`, port 4002, loopback and `actions: false` by default (`ATANOR_DASHBOARD_ACTIONS`). The token is always required.
 * `?token=` on a `GET` answers 303 and sets a signed `SameSite=Strict` cookie (`Max-Age` `cookie_max_age_s`, 86,400 s by default; `Secure` with `secure_cookie: true`). Requests without the cookie get 401.
+* When `actions: false` (default), no mutation controls render and direct LiveView mutation events are rejected. When `actions: true`, operators unlock actions per LiveView session with a scoped `cluster:admin` token (`Atanor.Admin.Tokens`, re-validated against the metadata store on every mutation) and explicit single-use confirmation to unfreeze cells, requeue or discard dead jobs, or pause, resume or cancel sweep operations; every action calls internal domain functions directly and writes an actor-attributed entry to the admin audit log (`Atanor.Admin.Audit`).
 * Cells and alarms page with `?after=` and `?limit=` (`page_size` 50, `max_page_size` 500). `Atanor.Dashboard.Poller` emits the native counters every `poll_ms` (5 s).
 
 ## 11. Test kit
@@ -446,7 +461,7 @@ The cost of one awake cell is in [cell-cost.md](cell-cost.md).
 
 ## 14. WASM engine
 
-The Rustler crate `native/atanor_wasm` runs Wasmtime 50 (`wasmtime`, `wasmtime-wasi`, `wasmtime-wasi-http`) on a pool it owns, off the BEAM schedulers.
+The Rustler crate `native/atanor_wasm` runs Wasmtime 51 (`wasmtime`, `wasmtime-wasi`, `wasmtime-wasi-http`) on a pool it owns, off the BEAM schedulers.
 
 ### 14.1 Own pool, not dirty schedulers
 The crate owns `threads` pinned OS worker threads (default: logical processors, capped by the cgroup `cpu.max` quota, rounded up), each running a single-threaded Tokio runtime with a `LocalSet`, fed from a bounded queue; `invoke/5` only enqueues. Waiting guests park across `.await` on their worker's `LocalSet` so other queued or nested calls run on the same thread without spawning extra OS threads. A separate epoch ticker thread sleeps `tick_ms` (10) and increments the epoch.

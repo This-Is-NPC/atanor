@@ -70,7 +70,7 @@ Remove it with the [uninstall steps](docs/how-to-operate-atanor.md#uninstall).
 | Your workers | HTTP and WebSocket on port 4000, TCP on the ports your manifests claim. |
 | Admin API | Port 4001, with a bearer token ([how](docs/how-to-use-the-admin-api.md)). |
 | Deploys | The `atanor` command, through a node or straight into the bucket ([reference](docs/cli.md)). |
-| Dashboard | Read-only, on port 4002 when `ATANOR_DASHBOARD_TOKEN` is set ([how](docs/how-to-open-the-dashboard.md)). |
+| Dashboard | Read-only by default (opt-in audited actions with `ATANOR_DASHBOARD_ACTIONS`), on port 4002 when `ATANOR_DASHBOARD_TOKEN` is set ([how](docs/how-to-open-the-dashboard.md)). |
 
 ## Requirements
 
