@@ -39,7 +39,10 @@ defmodule Atanor.StoreLog do
 
   @doc false
   def handle([:alambique, :store, :breaker, :open], %{cooldown_ms: cooldown}, meta, _) do
-    Logger.warning("atanor: #{breaker(meta)} open for #{cooldown} ms (#{inspect(meta.reason)}): #{meta.location}")
+    Logger.warning(
+      "atanor: #{breaker(meta)} open for #{cooldown} ms (#{inspect(meta.reason)}): #{meta.location}" <>
+        breaker_cause(meta)
+    )
   end
 
   def handle([:alambique, :store, :breaker, :close], _, meta, _),
@@ -93,6 +96,25 @@ defmodule Atanor.StoreLog do
   # Each location has two breakers: `:feed` for the feed objects and `:default` for the rest.
   defp breaker(%{class: :feed}), do: "store feed breaker"
   defp breaker(_meta), do: "store breaker"
+
+  defp breaker_cause(meta) do
+    first = format_failure(meta[:first_failure])
+    opened = format_failure(meta[:opened_by])
+
+    case {first, opened} do
+      {nil, nil} -> ""
+      {f, nil} -> " first=#{f}"
+      {nil, o} -> " opened_by=#{o}"
+      {f, f} -> " cause=#{f}"
+      {f, o} -> " first=#{f} opened_by=#{o}"
+    end
+  end
+
+  defp format_failure(%{reason: reason, operation: op}) when op != nil,
+    do: "#{inspect(op)}/#{inspect(reason)}"
+
+  defp format_failure(%{reason: reason}), do: inspect(reason)
+  defp format_failure(_), do: nil
 
   defp crash(%{kind: kind, detail: detail}) when kind != nil, do: " kind=#{inspect(kind)} detail=#{detail_text(detail)}"
   defp crash(_meta), do: ""

@@ -32,7 +32,9 @@ defmodule Atanor.StoreLogTest do
 
     failure = %{meta | reason: :timeout} |> Map.merge(%{operation: :get, counted: true})
     assert emit([:store, :failure], %{}, failure) =~ "reason=:timeout counted=true breaker=feed"
-    assert emit([:store, :failure], %{}, %{failure | class: :default}) =~ ~r/counted=true$/m
+    default_log = emit([:store, :failure], %{}, %{failure | class: :default})
+    assert default_log =~ "reason=:timeout counted=true"
+    refute default_log =~ "breaker=feed"
   end
 
   test "a store failure is logged with its operation, reason and whether the breaker counted it" do
@@ -120,5 +122,102 @@ defmodule Atanor.StoreLogTest do
     :ok = Atanor.StoreLog.detach()
     refute Enum.any?(:telemetry.list_handlers([:alambique, :store, :breaker, :open]), &(&1.id == "atanor-store-log"))
     :ok = Atanor.StoreLog.attach()
+  end
+
+  test "breaker open logs first_failure and opened_by metadata when present" do
+    same = %{reason: {:http, 503}, class: :http, operation: :get}
+    meta = %{instance: :x, location: "default", reason: :failures, first_failure: same, opened_by: same}
+
+    assert emit([:store, :breaker, :open], %{cooldown_ms: 5_000}, meta) =~
+             "store breaker open for 5000 ms (:failures): default cause=:get/{:http, 503}"
+
+    first = %{reason: :timeout_recv, class: :timeout, operation: :put}
+    opened = %{reason: {:http, 503}, class: :http, operation: :get}
+    diff_meta = %{meta | first_failure: first, opened_by: opened}
+
+    assert emit([:store, :breaker, :open], %{cooldown_ms: 5_000}, diff_meta) =~
+             "first=:put/:timeout_recv opened_by=:get/{:http, 503}"
+  end
+
+  defmodule FakeStore do
+    @behaviour Alambique.Store
+
+    @impl true
+    def location(_), do: "fake"
+    @impl true
+    def put(fun, _k, _b, _c, _m), do: fun.()
+    @impl true
+    def get(fun, _k), do: fun.()
+    @impl true
+    def head(fun, _k), do: fun.()
+    @impl true
+    def get_range(fun, _k, _o, _l), do: fun.()
+    @impl true
+    def list(fun, _p, _s, _l), do: fun.()
+    @impl true
+    def delete(fun, _k), do: fun.()
+  end
+
+  test "local overload failures are logged as uncounted and do not trip the store breaker, while real store failures do" do
+    alias Alambique.Store.Breaker
+
+    settings = %{failures: 2, cooldown_ms: 5_000, probe_timeout_ms: 10_000, detail_limit: 200, log_interval_ms: 60_000}
+    breaker = Breaker.new(settings, %{instance: :overload_test, location: "default", class: :default}, jitter: 0.0)
+
+    local_errors = [
+      {:error, {:store_crashed, :exit, {:timeout, {NimblePool, :checkout, []}}}},
+      {:error, {:request_crashed, :error, %RuntimeError{message: "Finch was unable to provide a connection"}}},
+      {:error, %Req.TransportError{reason: :pool_timeout}},
+      {:error, %Finch.Error{reason: :pool_not_available}}
+    ]
+
+    for err <- local_errors do
+      guarded = {Breaker, %{store: {FakeStore, fn -> err end}, breaker: breaker, feed: breaker}}
+
+      log =
+        capture_log(fn ->
+          assert ^err = Breaker.get(elem(guarded, 1), "k")
+        end)
+
+      assert log =~ "reason=:local"
+      assert log =~ "counted=false"
+      refute Breaker.open?(breaker)
+    end
+
+    # Deadline kills before network I/O or after a non-5xx response also stay local.
+    guarded = {Breaker, %{store: {FakeStore, fn -> {:ok, <<>>, %{}} end}, breaker: breaker, feed: breaker}}
+
+    for phase <- [:queued, :checked_out, :received] do
+      log = capture_log(fn -> Breaker.timed_out(guarded, {:get, phase}) end)
+      assert log =~ "reason=:local counted=false"
+      refute Breaker.open?(breaker)
+    end
+
+    assert %{state: :closed, failures: 0} = Breaker.status(breaker)
+
+    # Real store failures count, log, and open the breaker with first_failure and opened_by metadata.
+    fail_503 = {FakeStore, fn -> {:error, {:http, 503, "busy"}} end}
+    fail_timeout = {FakeStore, fn -> {:error, :timeout} end}
+
+    log1 =
+      capture_log(fn -> Breaker.put(%{store: fail_timeout, breaker: breaker, feed: breaker}, "k", "v", :any, %{}) end)
+
+    assert log1 =~ "reason=:timeout_recv counted=true"
+    refute Breaker.open?(breaker)
+
+    log2 = capture_log(fn -> Breaker.get(%{store: fail_503, breaker: breaker, feed: breaker}, "k") end)
+    assert log2 =~ "reason={:http, 503} counted=true"
+
+    assert log2 =~
+             "store breaker open for 5000 ms (:failures): default first=:put/:timeout_recv opened_by=:get/{:http, 503}"
+
+    assert Breaker.open?(breaker)
+
+    assert %{
+             state: :open,
+             failures: 2,
+             first_failure: %{reason: :timeout_recv, class: :timeout, operation: :put},
+             opened_by: %{reason: {:http, 503}, class: :http, operation: :get}
+           } = Breaker.status(breaker)
   end
 end
