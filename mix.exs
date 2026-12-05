@@ -14,6 +14,7 @@ defmodule Atanor.MixProject do
       elixirc_paths: elixirc_paths(Mix.env()),
       start_permanent: Mix.env() == :prod,
       deps: deps(),
+      dialyzer: dialyzer(),
       description: "A generic runtime for workers and stateful cells on the BEAM.",
       package: package(),
       test_coverage: [ignore_modules: coverage_ignore()],
@@ -46,6 +47,17 @@ defmodule Atanor.MixProject do
     |> Enum.map(&Regex.compile!/1)
   end
 
+  # PLTs live in _build, so they are cached with it. :mix is for Mix tasks
+  # under lib/mix/tasks/.
+  defp dialyzer do
+    [
+      plt_local_path: "_build/plts",
+      plt_core_path: "_build/plts",
+      plt_add_apps: [:mix, :ex_unit],
+      flags: [:unmatched_returns, :error_handling, :extra_return, :missing_return]
+    ]
+  end
+
   defp deps do
     [
       {:alambique, git: @alambique_git, tag: @alambique_tag, override: true},
@@ -69,7 +81,10 @@ defmodule Atanor.MixProject do
       {:lazy_html, ">= 0.1.0", only: :test},
       {:stream_data, "~> 1.1", only: :test},
       {:mint_web_socket, "~> 1.0", only: :test},
-      {:gen_smtp, "~> 1.2", only: :test}
+      {:gen_smtp, "~> 1.2", only: :test},
+      {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
+      {:dialyxir, "~> 1.4", only: [:dev, :test], runtime: false},
+      {:mix_audit, "~> 2.1", only: [:dev, :test], runtime: false}
     ]
   end
 end

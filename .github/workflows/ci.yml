@@ -38,8 +38,8 @@ jobs:
   static:
     name: static
     runs-on: ubuntu-latest
-    # Variable ATANOR_CI_TIMEOUT_STATIC, default 20.
-    timeout-minutes: ${{ fromJSON(vars.ATANOR_CI_TIMEOUT_STATIC || '20') }}
+    # Variable ATANOR_CI_TIMEOUT_STATIC, default 30.
+    timeout-minutes: ${{ fromJSON(vars.ATANOR_CI_TIMEOUT_STATIC || '30') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -51,8 +51,18 @@ jobs:
         run: mise run check:compile
       - name: Formatting
         run: mise run check:format
+      - name: Rust clippy
+        run: mise run check:clippy
+      - name: Rust cargo-deny
+        run: mise run check:deny
+      - name: Elixir dependency audit
+        run: mise run check:audit
+      - name: Elixir static analysis (Credo, Dialyzer, xref)
+        run: mise run check:elixir
       - name: Docs links
         run: mise run check:links
+      - name: README markers
+        run: mise run check:readme
       - name: Workflows
         run: mise run check:workflows
 
