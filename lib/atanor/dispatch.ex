@@ -33,6 +33,7 @@ defmodule Atanor.Dispatch do
   }
 
   alias Atanor.Diagnostics.Breadcrumb
+  alias Atanor.HTTP.Stream, as: HTTPStream
 
   @type call ::
           {:http, Request.t()}
@@ -329,9 +330,12 @@ defmodule Atanor.Dispatch do
         {:lost, :noconnection, false}
 
       true ->
-        rpc_remote(node, payload, Registry.config(env.instance).routing.remote_timeout_ms)
+        send_call(node, payload, Registry.config(env.instance).routing.remote_timeout_ms)
     end
   end
+
+  defp send_call(node, %{call: {:http, _}} = payload, timeout), do: rpc_remote_http(node, payload, timeout)
+  defp send_call(node, payload, timeout), do: rpc_remote(node, payload, timeout)
 
   defp rpc_remote(node, payload, timeout) do
     :erpc.call(node, __MODULE__, :remote, [payload], timeout)
@@ -339,6 +343,30 @@ defmodule Atanor.Dispatch do
     # Sent over a connection that later failed: the node may still have received it.
     :error, {:erpc, reason} -> {:lost, reason, true}
     kind, reason -> {:lost, {kind, reason}, true}
+  end
+
+  # Forwarded HTTP calls spawn a monitored process on the cell owner so streaming responses relay
+  # chunks directly over the BEAM protocol without buffering the body in `:erpc`.
+  defp rpc_remote_http(node, %{ref: ref} = payload, timeout) do
+    {pid, mref} = Node.spawn_monitor(node, __MODULE__, :remote_http, [payload])
+
+    receive do
+      {:atanor_http_reply, ^ref, outcome} ->
+        _ = Process.demonitor(mref, [:flush])
+        outcome
+
+      {:atanor_http_stream, ^ref, status, headers, ^pid} ->
+        stream = HTTPStream.new(pid, ref, monitor: mref)
+        {:executed, {:ok, Response.stream(status, headers, stream)}}
+
+      {:DOWN, ^mref, :process, ^pid, reason} ->
+        {:lost, reason, true}
+    after
+      timeout ->
+        _ = Process.exit(pid, :kill)
+        _ = Process.demonitor(mref, [:flush])
+        {:lost, :timeout, true}
+    end
   end
 
   defp emit_forward(env, cell, node, started, outcome) do
@@ -431,14 +459,62 @@ defmodule Atanor.Dispatch do
   defp idempotent?({:alarm, _, _}), do: true
   defp idempotent?(_), do: false
 
-  # The start message is part of the forwarding protocol; the caller no longer needs it.
+  # The start message and any late HTTP reply are part of the forwarding protocol.
   defp flush(ref) do
     receive do
-      {:atanor_started, ^ref} -> :ok
+      {:atanor_started, ^ref} -> flush(ref)
+      {:atanor_http_reply, ^ref, _} -> flush(ref)
+      {:atanor_http_stream, ^ref, _, _, _} -> flush(ref)
     after
       0 -> :ok
     end
   end
+
+  @doc false
+  # Runs on the node an HTTP call was forwarded to. Sends `{:atanor_http_reply, ref, outcome}` for
+  # buffered responses, errors, moves and rejections, or switches into the `Atanor.HTTP.Stream`
+  # credit-based relay for streaming responses.
+  @spec remote_http(map) :: :ok
+  def remote_http(%{from: from, ref: ref} = payload) do
+    caller_mref = Process.monitor(from)
+
+    case run_remote(payload) do
+      {:stream, deployment, status, headers, source} ->
+        _ = send(from, {:atanor_http_stream, ref, status, headers, self()})
+        HTTPStream.run_producer(source, from, ref, caller_mref: caller_mref, deployment: deployment)
+
+      outcome ->
+        _ = send(from, {:atanor_http_reply, ref, outcome})
+        _ = Process.demonitor(caller_mref, [:flush])
+        :ok
+    end
+  end
+
+  defp run_remote(%{
+         instance: instance,
+         worker: worker,
+         id: id,
+         socket: socket,
+         depth: depth,
+         cell: cell,
+         call: call,
+         from: from,
+         ref: ref
+       }) do
+    with {:ok, deployment} <- admit(instance, worker, id, cell) do
+      _ = send(from, {:atanor_started, ref})
+      env = %{Env.new(instance, deployment) | socket: socket, depth: depth}
+      finish_remote_http(deployment, handed_off(instance, call, local(env, cell, call, true)))
+    end
+  end
+
+  defp finish_remote_http(
+         deployment,
+         {:executed, {:ok, %Response{status: status, headers: headers, body: {:stream, source}}}}
+       ),
+       do: {:stream, deployment, status, headers, source}
+
+  defp finish_remote_http(_deployment, outcome), do: outcome
 
   @doc false
   # Runs on the node a call was forwarded to. Returns `{:moved, node | nil}`
@@ -694,11 +770,16 @@ defmodule Atanor.Dispatch do
   # (`Atanor.Jobs`, design §15.4). A WASM job has no such match: see `failed?/3`.
   defp classify(result, call, env) do
     if failed?(result, call, env) do
-      classify_failure(result, call)
+      classified = classify_failure(result, call)
+      if classified != result, do: dispose_response(result)
+      classified
     else
       result
     end
   end
+
+  defp dispose_response({:ok, %Response{body: {:stream, source}}}), do: HTTPStream.dispose(source)
+  defp dispose_response(_), do: :ok
 
   defp classify_failure(result, call) do
     cond do
@@ -763,7 +844,7 @@ defmodule Atanor.Dispatch do
   defp valid?(:handle_tcp, {:close, bytes}), do: iodata?(bytes)
   defp valid?(:handle_tcp, {:starttls, bytes, _}), do: iodata?(bytes)
   defp valid?(:ws_init, {:ok, _}), do: true
-  defp valid?(:ws_init, {:reject, response}), do: Response.valid?(response)
+  defp valid?(:ws_init, {:reject, response}), do: Response.valid?(response) and not Response.streaming?(response)
   defp valid?(:handle_ws, {:ok, _}), do: true
   defp valid?(:handle_ws, {:stop, _}), do: true
   defp valid?(:handle_ws, {:reply, frames, _}), do: is_list(frames) and Enum.all?(frames, &frame?/1)

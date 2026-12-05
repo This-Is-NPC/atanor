@@ -23,7 +23,7 @@ defmodule Atanor.HTTP do
 
   alias Atanor.{Admission, Auth, Cell, Dispatch, Env, Registry, Request, Response, Route, Telemetry, Workers}
   alias Atanor.Diagnostics.Breadcrumb
-  alias Atanor.HTTP.{Deadline, Socket}
+  alias Atanor.HTTP.{Deadline, Socket, Stream}
 
   @rejections %{400 => "bad_request", 403 => "forbidden", 404 => "not_found", 413 => "payload_too_large"}
 
@@ -173,7 +173,7 @@ defmodule Atanor.HTTP do
 
     with {:ok, cell, consistency} <- route(env, request),
          {:ok, response} <- Dispatch.execute(%{env | consistency: consistency}, cell, {:http, request}) do
-      write(conn, response)
+      write(conn, response, config, env)
     else
       {:error, reason} -> failure(conn, reason, config)
     end
@@ -267,7 +267,7 @@ defmodule Atanor.HTTP do
       {:ok, cell, _consistency} ->
         case Dispatch.execute(env, cell, {:ws_init, request}) do
           {:ok, {:ok, worker}} -> upgrade(conn, config, %{env: env, cell: cell, worker: worker})
-          {:ok, {:reject, response}} -> write(conn, response)
+          {:ok, {:reject, response}} -> write(conn, response, config, env)
           {:error, reason} -> failure(conn, reason, config)
         end
 
@@ -318,7 +318,10 @@ defmodule Atanor.HTTP do
     }
   end
 
-  defp write(conn, %Response{status: status, headers: headers, body: body}) do
+  defp write(conn, %Response{body: {:stream, _}} = response, config, env),
+    do: Stream.serve(conn, response, config, deployment: env.deployment)
+
+  defp write(conn, %Response{status: status, headers: headers, body: body}, _config, _env) do
     conn = Enum.reduce(headers, conn, fn {name, value}, conn -> put_resp_header(conn, String.downcase(name), value) end)
     send_resp(conn, status, body)
   end
