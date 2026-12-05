@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
-# cargo-deny (advisories, licenses, bans, sources; native/atanor_wasm/deny.toml)
-# on the NIF crate.
+# cargo-deny (advisories, licenses, bans, sources) on the NIF and Rust SDK crates.
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
-cd "$root/native/atanor_wasm"
 
-cargo deny --manifest-path Cargo.toml check
+(cd "$root/native/atanor_wasm" && cargo deny --manifest-path Cargo.toml check)
+(cd "$root/sdk/rust/atanor-sdk" && cargo deny --manifest-path Cargo.toml check)

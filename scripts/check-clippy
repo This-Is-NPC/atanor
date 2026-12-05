@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Run cargo clippy with warnings denied on the WASM NIF crate.
+# Run cargo clippy with warnings denied on the WASM NIF and Rust SDK crates.
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
-cd "$root/native/atanor_wasm"
 
-cargo clippy --all-targets -- -D warnings
+(cd "$root/native/atanor_wasm" && cargo clippy --all-targets -- -D warnings)
+(cd "$root/sdk/rust/atanor-sdk" && cargo clippy --all-targets --all-features -- -D warnings)
