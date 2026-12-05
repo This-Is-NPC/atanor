@@ -255,13 +255,21 @@ defmodule Atanor.Dispatch do
   defp route_call(%Env{consistency: c} = env, cell, call) when c != :strong, do: local(env, cell, call, false)
 
   defp route_call(env, cell, call) do
-    with {:ok, id} <- Cell.id(cell) do
+    with {:ok, id} <- Cell.id(cell),
+         :ok <- check_cell_epoch(env.instance, cell) do
       if Node.list() != [] do
         req = %{env: env, cell: cell, id: id, call: call}
         owned(req, Registry.config(env.instance).routing.attempts, nil)
       else
         route_single_node(env, cell, id, call)
       end
+    end
+  end
+
+  defp check_cell_epoch(instance, cell) do
+    case Cell.partitioned(instance, cell) do
+      {:error, {:unavailable, :fenced}} = fenced -> fenced
+      _ -> :ok
     end
   end
 
@@ -609,12 +617,20 @@ defmodule Atanor.Dispatch do
   # (`Router.owner/3` uses `Config.fetch!/1`; only `Router.remote/5` answers `:draining`);
   # the node then answers like one that does not own the cell, so the caller routes again.
   defp admit(instance, worker, id, cell) do
-    with :ok <- owns(instance, cell),
+    with :ok <- admit_partition(instance, cell),
+         :ok <- owns(instance, cell),
          :ok <- admit_owner(instance, elem(Cell.id(cell), 1)) do
       pinned(instance, worker, id)
     end
   rescue
     ArgumentError -> {:moved, nil}
+  end
+
+  defp admit_partition(instance, cell) do
+    case Cell.partitioned(instance, cell) do
+      {:error, {:unavailable, :fenced}} -> {:rejected, {:unavailable, :fenced}}
+      _ -> :ok
+    end
   end
 
   defp admit_owner(instance, id) do

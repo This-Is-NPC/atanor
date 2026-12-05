@@ -14,7 +14,7 @@ defmodule Atanor.Registry do
 
   @tables [:state, :workers, :pins, :routes, :listeners, :namespaces, :partitions]
   # Public table written by any process; emptied when it reaches its limit.
-  @shared [:pinned, :verified, :fence, :holds, :unknown_tokens, :takeover_throttle, :attempts]
+  @shared [:pinned, :verified, :fence, :holds, :unknown_tokens, :takeover_throttle, :attempts, :partition_meta]
 
   @spec child_spec(Config.t()) :: Supervisor.child_spec()
   def child_spec(%Config{} = config) do
@@ -128,20 +128,63 @@ defmodule Atanor.Registry do
   end
 
   @doc """
-  The number of partitions of a namespace (design §4.2): `nil` when it is not
-  partitioned. Answers from the active workers and, failing that, from the
-  pinned deployments, like `namespace/2`.
+  The active partition layout of a namespace (`%{epoch: e, partitions: n}`), or
+  `nil` when it is not partitioned. Prefers persisted epoch metadata from
+  `meta/partitions/<namespace>` and defaults to epoch 0 with the manifest's
+  `partitions` count.
+  """
+  @spec partition_layout(atom, String.t()) :: Atanor.Partition.layout() | nil
+  def partition_layout(name, ns) do
+    tables = tables(name)
+
+    case manifest_partitions(tables, ns) do
+      nil ->
+        nil
+
+      base_n ->
+        case :ets.lookup(tables.partition_meta, ns) do
+          [{_, %{epoch: epoch, partitions: n}}] -> %{epoch: epoch, partitions: n}
+          [] -> %{epoch: 0, partitions: base_n}
+        end
+    end
+  end
+
+  @doc """
+  The number of active partitions of a namespace (design §4.2): `nil` when it
+  is not partitioned. Answers from persisted epoch metadata when resharded,
+  otherwise from active workers or pinned deployments.
   """
   @spec partitions(atom, String.t()) :: pos_integer | nil
   def partitions(name, ns) do
-    tables = tables(name)
+    case partition_layout(name, ns) do
+      %{partitions: n} -> n
+      nil -> nil
+    end
+  end
 
+  @doc "The cached partition epoch/fence metadata for `namespace`, or `nil` when at default epoch 0."
+  @spec partition_meta(atom, String.t()) :: map | nil
+  def partition_meta(name, ns) do
+    case :ets.lookup(tables(name).partition_meta, ns) do
+      [{_, meta}] -> meta
+      [] -> nil
+    end
+  end
+
+  @doc "Stores the cached partition epoch/fence metadata for `namespace`."
+  @spec put_partition_meta(atom, String.t(), map) :: true
+  def put_partition_meta(name, ns, meta) when is_binary(ns) and is_map(meta),
+    do: :ets.insert(tables(name).partition_meta, {ns, meta})
+
+  @doc "Removes the cached partition epoch/fence metadata for `namespace`."
+  @spec delete_partition_meta(atom, String.t()) :: true
+  def delete_partition_meta(name, ns) when is_binary(ns),
+    do: :ets.delete(tables(name).partition_meta, ns)
+
+  defp manifest_partitions(tables, ns) do
     case :ets.lookup(tables.partitions, ns) do
-      [{_, n}] ->
-        n
-
-      [] ->
-        pinned_partitions(tables, ns)
+      [{_, n}] -> n
+      [] -> pinned_partitions(tables, ns)
     end
   end
 
