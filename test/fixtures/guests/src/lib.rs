@@ -2,13 +2,13 @@
 //! `scripts/build-wasm-fixtures`.
 
 macro_rules! world {
-    ($($feature:literal => $world:literal),* $(,)?) => {
+    ($($feature:literal => ($path:literal, $world:literal)),* $(,)?) => {
         mod bindings {
             $(
                 #[cfg(feature = $feature)]
                 wit_bindgen::generate!({
                     world: $world,
-                    path: "wit",
+                    path: $path,
                     generate_all,
                     pub_export_macro: true,
                 });
@@ -18,22 +18,26 @@ macro_rules! world {
 }
 
 world! {
-    "hello" => "plain",
-    "echo" => "plain",
-    "spin" => "plain",
-    "sleep" => "plain",
-    "hog" => "plain",
-    "fieldhog" => "plain",
-    "crash" => "plain",
-    "outbound" => "plain",
-    "cell" => "cell",
-    "secret" => "secret",
-    "caller" => "caller",
-    "alarm" => "alarm",
-    "job" => "job",
-    "socket" => "socket",
-    "channel" => "channel",
-    "sneaky" => "sneaky",
+    "hello" => ("wit", "plain"),
+    "echo" => ("wit", "plain"),
+    "spin" => ("wit", "plain"),
+    "sleep" => ("wit", "plain"),
+    "hog" => ("wit", "plain"),
+    "fieldhog" => ("wit", "plain"),
+    "crash" => ("wit", "plain"),
+    "outbound" => ("wit", "plain"),
+    "cell" => ("wit", "cell"),
+    "secret" => ("wit", "secret"),
+    "caller" => ("wit", "caller"),
+    "alarm" => ("wit", "alarm"),
+    "job" => ("wit", "job"),
+    "socket" => ("wit", "socket"),
+    "channel" => ("wit", "channel"),
+    "sneaky" => ("wit", "sneaky"),
+    "cell_v2" => ("wit-v2", "cell-v2"),
+    "job_v2" => ("wit-v2", "job-v2"),
+    "feed_v2" => ("wit-v2", "feed-v2"),
+    "routed_v2" => ("wit-v2", "routed-v2"),
 }
 
 use bindings::exports::wasi::http::incoming_handler::Guest;
@@ -80,12 +84,16 @@ mod alarm;
 mod caller;
 #[cfg(feature = "cell")]
 mod cell;
+#[cfg(feature = "cell_v2")]
+mod cell_v2;
 #[cfg(feature = "channel")]
 mod channel;
 #[cfg(feature = "crash")]
 mod crash;
 #[cfg(feature = "echo")]
 mod echo;
+#[cfg(feature = "feed_v2")]
+mod feed_v2;
 #[cfg(feature = "fieldhog")]
 mod fieldhog;
 #[cfg(feature = "hello")]
@@ -94,8 +102,12 @@ mod hello;
 mod hog;
 #[cfg(feature = "job")]
 mod job;
+#[cfg(feature = "job_v2")]
+mod job_v2;
 #[cfg(feature = "outbound")]
 mod outbound;
+#[cfg(feature = "routed_v2")]
+mod routed_v2;
 #[cfg(feature = "secret")]
 mod secret;
 #[cfg(feature = "sleep")]
@@ -113,12 +125,16 @@ use alarm::handle;
 use caller::handle;
 #[cfg(feature = "cell")]
 use cell::handle;
+#[cfg(feature = "cell_v2")]
+use cell_v2::handle;
 #[cfg(feature = "channel")]
 use channel::handle;
 #[cfg(feature = "crash")]
 use crash::handle;
 #[cfg(feature = "echo")]
 use echo::handle;
+#[cfg(feature = "feed_v2")]
+use feed_v2::handle;
 #[cfg(feature = "fieldhog")]
 use fieldhog::handle;
 #[cfg(feature = "hello")]
@@ -127,8 +143,12 @@ use hello::handle;
 use hog::handle;
 #[cfg(feature = "job")]
 use job::handle;
+#[cfg(feature = "job_v2")]
+use job_v2::handle;
 #[cfg(feature = "outbound")]
 use outbound::handle;
+#[cfg(feature = "routed_v2")]
+use routed_v2::handle;
 #[cfg(feature = "secret")]
 use secret::handle;
 #[cfg(feature = "sleep")]

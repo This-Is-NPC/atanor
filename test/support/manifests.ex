@@ -17,16 +17,18 @@ defmodule Atanor.Test.Manifests do
       "name" => name,
       "kind" => "native",
       "module" => Atom.to_string(Keyword.get(opts, :module, Atanor.Test.ProbeWorker)),
-      "bindings" => %{
-        "cells" =>
-          Map.new(Keyword.get(opts, :cells, %{}), fn {ns, migs} -> {ns, cell(migs, opts[:partitions][ns])} end),
-        "secrets" => Keyword.get(opts, :secrets, []),
-        "http" => %{"allow" => Keyword.get(opts, :allow, [])},
-        "workers" => Keyword.get(opts, :workers, []),
-        "alarms" => Keyword.get(opts, :alarms, false),
-        "sockets" => Keyword.get(opts, :sockets, false),
-        "jobs" => Keyword.get(opts, :jobs, false)
-      },
+      "bindings" =>
+        %{
+          "cells" =>
+            Map.new(Keyword.get(opts, :cells, %{}), fn {ns, migs} -> {ns, cell(migs, opts[:partitions][ns])} end),
+          "secrets" => Keyword.get(opts, :secrets, []),
+          "http" => %{"allow" => Keyword.get(opts, :allow, [])},
+          "workers" => Keyword.get(opts, :workers, []),
+          "alarms" => Keyword.get(opts, :alarms, false),
+          "sockets" => Keyword.get(opts, :sockets, false),
+          "jobs" => Keyword.get(opts, :jobs, false)
+        }
+        |> then(fn b -> if opts[:feed], do: Map.put(b, "feed", opts[:feed]), else: b end),
       "routes" =>
         for({host, path} <- Keyword.get(opts, :routes, []), do: %{"http" => %{"host" => host, "path" => path}}) ++
           for(route <- Keyword.get(opts, :tcp, []), do: tcp_route(route)),
@@ -34,6 +36,9 @@ defmodule Atanor.Test.Manifests do
     }
     |> then(fn manifest ->
       if opts[:callable_by], do: Map.put(manifest, "callable_by", opts[:callable_by]), else: manifest
+    end)
+    |> then(fn manifest ->
+      if opts[:route_key], do: Map.put(manifest, "route_key", opts[:route_key]), else: manifest
     end)
   end
 

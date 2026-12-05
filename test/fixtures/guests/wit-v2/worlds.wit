@@ -1,0 +1,25 @@
+package atanor:guests-v2;
+
+world cell-v2 {
+  include wasi:http/proxy@0.2.12;
+  import atanor:cell/sql@0.2.0;
+}
+
+world job-v2 {
+  include wasi:http/proxy@0.2.12;
+  import atanor:cell/sql@0.2.0;
+  import atanor:cell/jobs@0.1.0;
+  export atanor:worker/job-handler@0.2.0;
+}
+
+world feed-v2 {
+  include wasi:http/proxy@0.2.12;
+  import atanor:cell/sql@0.2.0;
+  import atanor:cell/feed@0.2.0;
+}
+
+world routed-v2 {
+  include wasi:http/proxy@0.2.12;
+  import atanor:cell/sql@0.2.0;
+  export atanor:worker/route-key@0.2.0;
+}

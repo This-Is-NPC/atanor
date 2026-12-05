@@ -8,7 +8,17 @@ defmodule Atanor.WasmCompileTest do
   alias Atanor.Wasm.{Cache, Native}
   alias AtanorTestkit.Node
 
-  @grants %{sql: false, secrets: false, call: false, http: false, alarms: false, sockets: false, jobs: false}
+  @grants %{
+    sql: false,
+    secrets: false,
+    call: false,
+    http: false,
+    alarms: false,
+    sockets: false,
+    jobs: false,
+    feed: false,
+    route_key: false
+  }
 
   setup do
     node = Node.start()
