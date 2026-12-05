@@ -9,7 +9,7 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
-wit-bindgen = "0.51"
+atanor-sdk = { path = "../../../sdk/rust/atanor-sdk", default-features = false, features = ["sql", "jobs", "sockets"] }
 
 [profile.release]
 opt-level = "s"

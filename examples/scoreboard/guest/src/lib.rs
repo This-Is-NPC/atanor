@@ -7,25 +7,10 @@
 //!
 //! A write and its `rank` job go in one transaction. The job recomputes the rankings.
 
-mod bindings {
-    wit_bindgen::generate!({
-        world: "scoreboard",
-        path: "wit",
-        generate_all,
-        pub_export_macro: true,
-    });
-}
-
-use bindings::atanor::cell::jobs::{self, NewJob};
-use bindings::atanor::cell::sockets;
-use bindings::atanor::cell::sql::{self, Address, Statement, Value};
-use bindings::exports::atanor::worker::job_handler::Guest as JobHandler;
-use bindings::exports::atanor::worker::socket_handler::{
-    Frame, Guest as SocketHandler, Incoming, Reply, Request as SocketRequest, Upgrade,
-};
-use bindings::exports::wasi::http::incoming_handler::Guest as Http;
-use bindings::wasi::http::types::{
-    Fields, IncomingBody, IncomingRequest, Method, OutgoingBody, OutgoingResponse, ResponseOutparam,
+use atanor_sdk::sockets;
+use atanor_sdk::{
+    export_http, export_job, export_socket, Cell, HttpHandler, Incoming, Job, JobError, JobHandler,
+    NewJob, Reply, Request, Response, Rows, SocketHandler, SqlError, Statement, Value,
 };
 
 const NAMESPACE: &str = "rooms";
@@ -38,18 +23,16 @@ const VERSION: &str = match option_env!("SCOREBOARD_VERSION") {
 };
 
 struct Handler;
-bindings::export!(Handler with_types_in bindings);
 
-struct Reply2 {
-    status: u16,
-    body: String,
+export_http!(Handler);
+export_job!(Handler);
+export_socket!(Handler);
+
+fn json(status: u16, body: String) -> Response {
+    Response::json_raw(status, body).header("x-scoreboard-version", VERSION)
 }
 
-fn json(status: u16, body: String) -> Reply2 {
-    Reply2 { status, body }
-}
-
-fn error(status: u16, message: &str) -> Reply2 {
+fn error(status: u16, message: &str) -> Response {
     json(status, format!("{{\"error\":{}}}", quote(message)))
 }
 
@@ -74,91 +57,28 @@ fn valid_name(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || "._:-".contains(c))
 }
 
-fn decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'+' => out.push(b' '),
-            b'%' if s
-                .get(i + 1..i + 3)
-                .is_some_and(|h| u8::from_str_radix(h, 16).is_ok()) =>
-            {
-                out.push(u8::from_str_radix(&s[i + 1..i + 3], 16).unwrap());
-                i += 2;
-            }
-            b => out.push(b),
-        }
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn param(query: &str, name: &str) -> Option<String> {
-    query.split('&').find_map(|pair| {
-        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        (k == name).then(|| decode(v))
-    })
-}
-
-fn text(v: &Value) -> String {
+fn text(v: Option<&Value>) -> String {
     match v {
-        Value::Text(s) => s.clone(),
-        Value::Integer(i) => i.to_string(),
+        Some(Value::Text(s)) => s.clone(),
+        Some(Value::Integer(i)) => i.to_string(),
         _ => String::new(),
     }
 }
 
-fn int(v: &Value) -> i64 {
-    match v {
-        Value::Integer(i) => *i,
-        _ => 0,
-    }
+fn int(v: Option<&Value>) -> i64 {
+    v.and_then(Value::as_i64).unwrap_or(0)
 }
 
-// `overloaded`, `busy` and `store_unavailable` did not run the call: 503 tells the client to retry (the
-// ingress adds `Retry-After`). `sync_failed` may have been applied, so it stays a 500.
-fn status_of(message: &str) -> u16 {
-    let retry = ["overloaded", "busy", "store_unavailable"]
-        .iter()
-        .any(|code| message.starts_with(code));
-    if retry {
-        503
-    } else {
-        500
-    }
+fn failure(err: SqlError) -> Response {
+    error(err.http_status(), &err.to_string())
 }
 
-fn failure(e: sql::Error) -> Reply2 {
-    let message = match e {
-        sql::Error::NotGranted(what) => format!("not granted: {what}"),
-        sql::Error::Failed(why) => why,
-    };
-    error(status_of(&message), &message)
-}
-
-fn cell(room: &str) -> Address {
-    Address {
-        namespace: NAMESPACE.into(),
-        key: room.into(),
-    }
-}
-
-fn route(method: &str, path: &str, query: &str) -> Reply2 {
-    let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
-    match (method, parts.as_slice()) {
-        ("POST", ["rooms", room, "scores"]) if valid_name(room) => record(room, query),
-        ("GET", ["rooms", room, "writes"]) if valid_name(room) => writes(room, query),
-        ("GET", ["rooms", room]) if valid_name(room) => summary(room),
-        _ => error(404, "not_found"),
-    }
-}
-
-fn record(room: &str, query: &str) -> Reply2 {
-    let id = param(query, "id").unwrap_or_default();
-    let player = param(query, "player").unwrap_or_default();
-    let points = param(query, "points").and_then(|p| p.parse::<i64>().ok());
+fn record(room: &str, request: &Request) -> Response {
+    let id = request.query_param("id").unwrap_or_default();
+    let player = request.query_param("player").unwrap_or_default();
+    let points = request
+        .query_param("points")
+        .and_then(|p| p.parse::<i64>().ok());
     let (true, true, Some(points)) = (valid_name(&id), valid_name(&player), points) else {
         return error(
             400,
@@ -167,37 +87,23 @@ fn record(room: &str, query: &str) -> Reply2 {
     };
     // `once=1` makes a retry of the same id a no-op; without it every request appends a row, so a
     // duplicate is visible to a checker.
-    let sql = if param(query, "once").as_deref() == Some("1") {
+    let once = request.query_param("once").as_deref() == Some("1");
+    let sql = if once {
         "INSERT INTO writes (id, player, points) SELECT ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM writes WHERE id = ?)"
     } else {
         "INSERT INTO writes (id, player, points) VALUES (?, ?, ?)"
     };
     let mut params = vec![
-        Value::Text(id.clone()),
-        Value::Text(player.clone()),
-        Value::Integer(points),
+        Value::from(id.clone()),
+        Value::from(player.clone()),
+        Value::from(points),
     ];
-    if sql.contains("NOT EXISTS") {
-        params.push(Value::Text(id.clone()));
+    if once {
+        params.push(Value::from(id.clone()));
     }
-    let job = NewJob {
-        kind: "rank".into(),
-        payload: vec![],
-        scheduled_at_ms: None,
-        max_attempts: None,
-        unique_key: None,
-        unique_period: None,
-        idempotency_key: None,
-    };
+    let job = NewJob::new("rank", Vec::new());
     // The row and the job commit together or not at all.
-    match jobs::enqueue_batch(
-        &cell(room),
-        &[Statement {
-            sql: sql.into(),
-            params,
-        }],
-        &job,
-    ) {
+    match Cell::new(NAMESPACE, room).enqueue_batch(&[Statement::new(sql, params)], &job) {
         Ok(_) => {
             let event = format!(
                 "{{\"type\":\"score\",\"id\":{},\"player\":{},\"points\":{points}}}",
@@ -210,36 +116,34 @@ fn record(room: &str, query: &str) -> Reply2 {
                 format!("{{\"id\":{},\"room\":{}}}", quote(&id), quote(room)),
             )
         }
-        Err(jobs::Error::NotGranted(what)) => error(403, &format!("not granted: {what}")),
-        Err(jobs::Error::Failed(why)) => error(status_of(&why), &why),
+        Err(err) => error(err.http_status(), &err.to_string()),
     }
 }
 
-fn writes(room: &str, query: &str) -> Reply2 {
-    let after = param(query, "after")
+fn writes(room: &str, request: &Request) -> Response {
+    let after = request
+        .query_param("after")
         .and_then(|v| v.parse::<i64>().ok())
         .unwrap_or(0);
-    let limit = param(query, "limit")
+    let limit = request
+        .query_param("limit")
         .and_then(|v| v.parse::<i64>().ok())
         .unwrap_or(PAGE_MAX)
         .clamp(1, PAGE_MAX);
-    let rows = sql::query(
-        &cell(room),
+    match Cell::new(NAMESPACE, room).query(
         "SELECT seq, id, player, points FROM writes WHERE seq > ? ORDER BY seq LIMIT ?",
-        &[Value::Integer(after), Value::Integer(limit)],
-    );
-    match rows {
+        &[Value::from(after), Value::from(limit)],
+    ) {
         Ok(rows) => {
             let items: Vec<String> = rows
-                .rows
                 .iter()
                 .map(|r| {
                     format!(
                         "{{\"seq\":{},\"id\":{},\"player\":{},\"points\":{}}}",
-                        int(&r[0]),
-                        quote(&text(&r[1])),
-                        quote(&text(&r[2])),
-                        int(&r[3])
+                        int(r.get(0)),
+                        quote(&text(r.get(1))),
+                        quote(&text(r.get(2))),
+                        int(r.get(3))
                     )
                 })
                 .collect();
@@ -252,110 +156,68 @@ fn writes(room: &str, query: &str) -> Reply2 {
                 ),
             )
         }
-        Err(e) => failure(e),
+        Err(err) => failure(err),
     }
 }
 
-fn summary(room: &str) -> Reply2 {
-    let cell = cell(room);
+fn summary(room: &str) -> Response {
     let statements = [
-        Statement {
-            sql: "SELECT COUNT(*), COALESCE(MAX(seq), 0) FROM writes".into(),
-            params: vec![],
-        },
-        Statement {
-            sql: "SELECT COALESCE((SELECT value FROM meta WHERE key = 'ranked_through'), 0)".into(),
-            params: vec![],
-        },
-        Statement {
-            sql: "SELECT rank, player, total FROM rankings ORDER BY rank, player LIMIT 100".into(),
-            params: vec![],
-        },
+        Statement::sql("SELECT COUNT(*), COALESCE(MAX(seq), 0) FROM writes"),
+        Statement::sql("SELECT COALESCE((SELECT value FROM meta WHERE key = 'ranked_through'), 0)"),
+        Statement::sql("SELECT rank, player, total FROM rankings ORDER BY rank, player LIMIT 100"),
     ];
-    match sql::batch(&cell, &statements) {
+    match Cell::new(NAMESPACE, room).batch(&statements) {
         Ok(sets) => {
-            let (count, last) = (int(&sets[0].rows[0][0]), int(&sets[0].rows[0][1]));
-            let ranked = int(&sets[1].rows[0][0]);
+            let (count, last) = sets
+                .first()
+                .and_then(Rows::first)
+                .map_or((0, 0), |r| (int(r.get(0)), int(r.get(1))));
+            let ranked = sets
+                .get(1)
+                .and_then(Rows::first)
+                .map_or(0, |r| int(r.get(0)));
+            let rankings = sets.get(2).map_or_else(|| "[]".to_string(), rankings_json);
             json(
                 200,
                 format!(
-                    "{{\"room\":{},\"writes\":{count},\"last_seq\":{last},\"ranked_through\":{ranked},\"rankings\":{}}}",
-                    quote(room),
-                    rankings_json(&sets[2])
+                    "{{\"room\":{},\"writes\":{count},\"last_seq\":{last},\"ranked_through\":{ranked},\"rankings\":{rankings}}}",
+                    quote(room)
                 ),
             )
         }
-        Err(e) => failure(e),
+        Err(err) => failure(err),
     }
 }
 
-fn rankings_json(rows: &sql::Rows) -> String {
+fn rankings_json(rows: &Rows) -> String {
     let items: Vec<String> = rows
-        .rows
         .iter()
         .map(|r| {
             format!(
                 "{{\"rank\":{},\"player\":{},\"total\":{}}}",
-                int(&r[0]),
-                quote(&text(&r[1])),
-                int(&r[2])
+                int(r.get(0)),
+                quote(&text(r.get(1))),
+                int(r.get(2))
             )
         })
         .collect();
     format!("[{}]", items.join(","))
 }
 
-impl Http for Handler {
-    fn handle(request: IncomingRequest, out: ResponseOutparam) {
-        let method = match request.method() {
-            Method::Get => "GET".to_string(),
-            Method::Post => "POST".to_string(),
-            Method::Other(m) => m,
-            other => format!("{other:?}"),
-        };
-        let target = request.path_with_query().unwrap_or_default();
-        let (path, query) = target.split_once('?').unwrap_or((target.as_str(), ""));
-        // The body is not used; read it so the request is consumed.
-        if let Ok(body) = request.consume() {
-            let stream = body.stream().unwrap();
-            while stream.blocking_read(65536).is_ok() {}
-            drop(stream);
-            IncomingBody::finish(body);
+impl HttpHandler for Handler {
+    fn handle(request: Request) -> Response {
+        let segments = request.path_segments();
+        match (request.method(), segments.as_slice()) {
+            ("POST", ["rooms", room, "scores"]) if valid_name(room) => record(room, &request),
+            ("GET", ["rooms", room, "writes"]) if valid_name(room) => writes(room, &request),
+            ("GET", ["rooms", room]) if valid_name(room) => summary(room),
+            _ => error(404, "not_found"),
         }
-        let reply = route(&method, path, query);
-
-        let headers = Fields::from_list(&[
-            ("content-type".to_string(), b"application/json".to_vec()),
-            (
-                "x-scoreboard-version".to_string(),
-                VERSION.as_bytes().to_vec(),
-            ),
-        ])
-        .unwrap();
-        let response = OutgoingResponse::new(headers);
-        response.set_status_code(reply.status).unwrap();
-        let body = response.body().unwrap();
-        ResponseOutparam::set(out, Ok(response));
-        let stream = body.write().unwrap();
-        for chunk in reply.body.as_bytes().chunks(4096) {
-            stream.blocking_write_and_flush(chunk).unwrap();
-        }
-        drop(stream);
-        OutgoingBody::finish(body, None).unwrap();
     }
 }
 
 impl JobHandler for Handler {
-    fn handle_job(
-        _namespace: String,
-        key: String,
-        _id: String,
-        _idempotency_key: String,
-        _kind: String,
-        _payload: Vec<u8>,
-        _attempt: u32,
-    ) -> Result<(), String> {
-        let cell = cell(&key);
+    fn handle_job(job: Job) -> Result<(), JobError> {
         let statements = [
             "DELETE FROM rankings",
             "INSERT INTO rankings (player, total, rank) SELECT player, total, RANK() OVER (ORDER BY total DESC) FROM (SELECT player, SUM(points) AS total FROM writes GROUP BY player)",
@@ -363,45 +225,38 @@ impl JobHandler for Handler {
             "SELECT value FROM meta WHERE key = 'ranked_through'",
             "SELECT rank, player, total FROM rankings ORDER BY rank, player LIMIT 10",
         ]
-        .map(|sql| Statement { sql: sql.into(), params: vec![] });
-        let sets = sql::batch(&cell, &statements).map_err(|e| format!("{e:?}"))?;
-        let event = format!(
-            "{{\"type\":\"rankings\",\"ranked_through\":{},\"top\":{}}}",
-            int(&sets[3].rows[0][0]),
-            rankings_json(&sets[4])
-        );
-        let _ = sockets::send_to_cell(NAMESPACE, &key, event.as_bytes());
+        .map(Statement::sql);
+        let sets = job.cell().batch(&statements).map_err(JobError::from_sql)?;
+        let ranked_through = sets
+            .get(3)
+            .and_then(Rows::first)
+            .map_or(0, |r| int(r.get(0)));
+        let top = sets.get(4).map_or_else(|| "[]".to_string(), rankings_json);
+        let event =
+            format!("{{\"type\":\"rankings\",\"ranked_through\":{ranked_through},\"top\":{top}}}");
+        let _ = sockets::send_to_cell(NAMESPACE, &job.key, event.as_bytes());
         Ok(())
     }
 }
 
 impl SocketHandler for Handler {
-    fn on_open(_socket: String, _request: SocketRequest) -> Result<Upgrade, String> {
-        Ok(Upgrade::Accept)
-    }
-
     fn on_message(_socket: String, message: Incoming) -> Result<Reply, String> {
-        let say = |t: String| {
-            Ok(Reply {
-                frames: vec![Frame::Text(t)],
-                close: false,
-            })
-        };
         match message {
             // `join ROOM`: attach, then the room's events arrive as cell messages.
             Incoming::Text(t) => match t.split_once(' ') {
                 Some(("join", room)) if valid_name(room) => {
                     match sockets::attach(NAMESPACE, room) {
-                        Ok(()) => say(format!("{{\"type\":\"joined\",\"room\":{}}}", quote(room))),
+                        Ok(()) => Ok(Reply::text(format!(
+                            "{{\"type\":\"joined\",\"room\":{}}}",
+                            quote(room)
+                        ))),
                         Err(_) => Err("cannot attach".into()),
                     }
                 }
-                _ => say("{\"error\":\"send: join ROOM\"}".into()),
+                _ => Ok(Reply::text("{\"error\":\"send: join ROOM\"}")),
             },
-            Incoming::Cell(bytes) => say(String::from_utf8_lossy(&bytes).into_owned()),
-            Incoming::Binary(_) => say("{\"error\":\"text frames only\"}".into()),
+            Incoming::Cell(bytes) => Ok(Reply::text(String::from_utf8_lossy(&bytes).into_owned())),
+            Incoming::Binary(_) => Ok(Reply::text("{\"error\":\"text frames only\"}")),
         }
     }
-
-    fn on_close(_socket: String) {}
 }

@@ -56,7 +56,7 @@ sources = ["test/fixtures/guests/Cargo.toml", "test/fixtures/guests/src/**", "te
 outputs = ["test/fixtures/wasm/*.wasm"]
 
 [tasks."test:native"]
-description = "Run the Rust unit tests of the WASM crate"
+description = "Run the Rust unit tests of the WASM NIF and Rust SDK crates"
 run = "scripts/test-native"
 
 [tasks."test:coverage"]
@@ -146,11 +146,11 @@ description = "Check the formatting of the Elixir sources and of each Rust crate
 run = "scripts/format-check"
 
 [tasks."check:clippy"]
-description = "Run cargo clippy with warnings denied on the WASM NIF crate"
+description = "Run cargo clippy with warnings denied on the WASM NIF and Rust SDK crates"
 run = "scripts/check-clippy"
 
 [tasks."check:deny"]
-description = "Run cargo-deny (advisories, licenses, bans, sources) on the WASM NIF crate (native/atanor_wasm/deny.toml)"
+description = "Run cargo-deny (advisories, licenses, bans, sources) on the WASM NIF and Rust SDK crates"
 run = "scripts/check-deny"
 
 [tasks."check:audit"]
@@ -243,13 +243,13 @@ run = "scripts/bench-detector"
 [tasks."build:scoreboard"]
 description = "Build the scoreboard example (WASM) into examples/scoreboard/scoreboard.wasm"
 run = "scripts/build-scoreboard"
-sources = ["examples/scoreboard/guest/src/**", "examples/scoreboard/guest/Cargo.toml", "examples/scoreboard/guest/wit/world.wit", "wit/**/*.wit"]
+sources = ["examples/scoreboard/guest/src/**", "examples/scoreboard/guest/Cargo.toml", "sdk/rust/atanor-sdk/src/**", "sdk/rust/atanor-sdk/Cargo.toml", "wit/**/*.wit"]
 outputs = ["examples/scoreboard/scoreboard.wasm"]
 
 [tasks."build:load-plain"]
 description = "Build the plain WASM worker of the load tests (examples/load-plain) into examples/load-plain/load-plain.wasm"
 run = "scripts/build-load-plain"
-sources = ["examples/load-plain/guest/src/**", "examples/load-plain/guest/Cargo.toml", "examples/load-plain/guest/wit/world.wit", "wit/**/*.wit"]
+sources = ["examples/load-plain/guest/src/**", "examples/load-plain/guest/Cargo.toml", "sdk/rust/atanor-sdk/src/**", "sdk/rust/atanor-sdk/Cargo.toml", "wit/**/*.wit"]
 outputs = ["examples/load-plain/load-plain.wasm", "test/fixtures/wasm/load-plain.wasm"]
 
 [tasks."check:workflows"]
