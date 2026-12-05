@@ -27,6 +27,25 @@ defmodule Atanor.Manifest do
           {:http, host :: String.t(), path :: String.t()}
           | {:tcp, listener :: String.t(), protocol :: :thousand_island | :ranch}
   @type allow :: {scheme :: String.t() | nil, host :: String.t(), port :: :inet.port_number() | nil}
+  @type extractor ::
+          {:path_segment, non_neg_integer}
+          | {:query, String.t()}
+          | {:header, String.t()}
+          | {:static, String.t()}
+  @type route_consistency ::
+          :strong
+          | {:bounded, pos_integer}
+          | {:bounded, pos_integer, [String.t()]}
+  @type declarative_route_key :: %{
+          namespace: String.t(),
+          from: extractor,
+          partition_from: extractor | nil,
+          consistency: route_consistency
+        }
+  @type route_key ::
+          {:declarative, declarative_route_key}
+          | {:wasm, %{optional(:timeout_ms | :cpu_ms | :fuel) => pos_integer}}
+          | nil
   @type t :: %__MODULE__{
           name: String.t(),
           kind: :native | :wasm,
@@ -41,7 +60,9 @@ defmodule Atanor.Manifest do
           alarms: boolean,
           sockets: boolean,
           jobs: boolean,
+          feed: boolean,
           routes: [route],
+          route_key: route_key,
           limits: %{optional(atom) => pos_integer}
         }
 
@@ -59,7 +80,9 @@ defmodule Atanor.Manifest do
     alarms: false,
     sockets: false,
     jobs: false,
+    feed: false,
     routes: [],
+    route_key: nil,
     limits: %{}
   ]
 
@@ -74,7 +97,10 @@ defmodule Atanor.Manifest do
   # The longest atom the VM accepts.
   @max_module_bytes 255
   @path ~r/\A\/[^\s?#]*\z/
+  @header_name ~r/\A[a-z0-9-]+\z/
+  @http_method ~r/\A[A-Z]+\z/
   @limits %{"timeout_ms" => :timeout_ms, "memory_bytes" => :memory_bytes, "fuel" => :fuel, "cpu_ms" => :cpu_ms}
+  @route_key_limits %{"timeout_ms" => :timeout_ms, "cpu_ms" => :cpu_ms, "fuel" => :fuel}
 
   @doc "Whether `value` is a valid worker name (`[a-z0-9_-]+`)."
   @spec worker_name?(term) :: boolean
@@ -88,10 +114,11 @@ defmodule Atanor.Manifest do
   @doc "Parses and validates a manifest map."
   @spec parse(term) :: {:ok, t} | {:error, {:invalid_manifest, [String.t() | non_neg_integer], term}}
   def parse(map) when is_map(map) do
-    with :ok <- keys(map, ~w(manifest_version name kind module component bindings callable_by routes limits), []),
+    with :ok <-
+           keys(map, ~w(manifest_version name kind module component bindings callable_by routes route_key limits), []),
          {:ok, header} <- parse_header(map),
          {:ok, bindings} <- bindings(Map.get(map, "bindings", %{}), ["bindings"]),
-         {:ok, extra} <- parse_extra(map) do
+         {:ok, extra} <- parse_extra(map, header, bindings) do
       {:ok, struct!(__MODULE__, header ++ bindings ++ extra)}
     end
   end
@@ -107,12 +134,13 @@ defmodule Atanor.Manifest do
     end
   end
 
-  defp parse_extra(map) do
+  defp parse_extra(map, header, bindings) do
     with {:ok, callable_by} <-
            optional(map, "callable_by", [], [], &list(&1, &2, @name, "a list of worker names")),
          {:ok, routes} <- optional(map, "routes", [], [], &routes/2),
+         {:ok, route_key} <- optional(map, "route_key", nil, [], &route_key(&1, &2, header, bindings)),
          {:ok, limits} <- optional(map, "limits", %{}, [], &limits/2) do
-      {:ok, [callable_by: callable_by, routes: routes, limits: limits]}
+      {:ok, [callable_by: callable_by, routes: routes, route_key: route_key, limits: limits]}
     end
   end
 
@@ -134,11 +162,13 @@ defmodule Atanor.Manifest do
   @spec to_map(t) :: map
   def to_map(%__MODULE__{} = m) do
     code = if m.kind == :native, do: %{"module" => m.module}, else: %{"component" => m.component}
-    # Left out when empty, so a manifest without it keeps its canonical form and package id.
+    # Left out when empty/default, so a manifest without them keeps its canonical form and package id.
     callers = if m.callable_by == [], do: %{}, else: %{"callable_by" => m.callable_by}
+    route_key = if is_nil(m.route_key), do: %{}, else: %{"route_key" => route_key_to_map(m.route_key)}
 
     code
     |> Map.merge(callers)
+    |> Map.merge(route_key)
     |> Map.merge(%{
       "manifest_version" => @version,
       "name" => m.name,
@@ -150,7 +180,7 @@ defmodule Atanor.Manifest do
   end
 
   defp bindings_to_map(%__MODULE__{} = m) do
-    %{
+    base = %{
       "cells" => Map.new(m.cells, fn {ns, migs} -> {ns, cell_map(migs, m.partitions[ns])} end),
       "secrets" => m.secrets,
       "http" => %{"allow" => Enum.map(m.http_allow, &allow_string/1)},
@@ -159,6 +189,8 @@ defmodule Atanor.Manifest do
       "sockets" => m.sockets,
       "jobs" => m.jobs
     }
+
+    if m.feed, do: Map.put(base, "feed", true), else: base
   end
 
   @doc "The canonical manifest as JSON with sorted keys, the same for equal manifests."
@@ -207,6 +239,34 @@ defmodule Atanor.Manifest do
   defp route_map({:http, host, path}), do: %{"http" => %{"host" => host, "path" => path}}
   defp route_map({:tcp, listener, :thousand_island}), do: %{"tcp" => %{"listener" => listener}}
   defp route_map({:tcp, listener, :ranch}), do: %{"tcp" => %{"listener" => listener, "protocol" => "ranch"}}
+
+  defp route_key_to_map({:wasm, limits}) when map_size(limits) == 0, do: "wasm"
+
+  defp route_key_to_map({:wasm, limits}) do
+    limits
+    |> Map.new(fn {k, v} -> {Atom.to_string(k), v} end)
+    |> Map.put("wasm", true)
+  end
+
+  defp route_key_to_map({:declarative, spec}) do
+    base = %{"namespace" => spec.namespace, "from" => extractor_to_map(spec.from)}
+
+    base =
+      if spec.partition_from,
+        do: Map.put(base, "partition_from", extractor_to_map(spec.partition_from)),
+        else: base
+
+    case spec.consistency do
+      :strong -> base
+      {:bounded, ms} -> Map.put(base, "consistency", %{"bounded_ms" => ms})
+      {:bounded, ms, methods} -> Map.put(base, "consistency", %{"bounded_ms" => ms, "methods" => methods})
+    end
+  end
+
+  defp extractor_to_map({:path_segment, index}), do: %{"path_segment" => index}
+  defp extractor_to_map({:query, name}), do: %{"query" => name}
+  defp extractor_to_map({:header, name}), do: %{"header" => name}
+  defp extractor_to_map({:static, value}), do: %{"static" => value}
 
   defp allow_string({scheme, host, port}),
     do: if(scheme, do: scheme <> "://", else: "") <> host <> if(port, do: ":#{port}", else: "")
@@ -281,7 +341,7 @@ defmodule Atanor.Manifest do
   end
 
   defp bindings(map, path) when is_map(map) do
-    with :ok <- keys(map, ~w(cells secrets http workers alarms sockets jobs), path),
+    with :ok <- keys(map, ~w(cells secrets http workers alarms sockets jobs feed), path),
          {:ok, resources} <- resource_bindings(map, path),
          {:ok, flags} <- flag_bindings(map, path) do
       {:ok, resources ++ flags}
@@ -312,8 +372,9 @@ defmodule Atanor.Manifest do
   defp flag_bindings(map, path) do
     with {:ok, alarms} <- optional(map, "alarms", false, path, &boolean/2),
          {:ok, sockets} <- optional(map, "sockets", false, path, &boolean/2),
-         {:ok, jobs} <- optional(map, "jobs", false, path, &boolean/2) do
-      {:ok, [alarms: alarms, sockets: sockets, jobs: jobs]}
+         {:ok, jobs} <- optional(map, "jobs", false, path, &boolean/2),
+         {:ok, feed} <- optional(map, "feed", false, path, &boolean/2) do
+      {:ok, [alarms: alarms, sockets: sockets, jobs: jobs, feed: feed]}
     end
   end
 
@@ -603,4 +664,124 @@ defmodule Atanor.Manifest do
     do: {:cont, {:ok, Map.put(acc, Map.fetch!(@limits, key), value)}}
 
   defp put_limit({key, _value}, _acc, path), do: {:halt, expected(path ++ [key], "a positive integer")}
+
+  defp route_key(value, path, header, bindings) do
+    with :ok <- route_key_kind(header, path) do
+      parse_route_key(value, path, bindings)
+    end
+  end
+
+  defp route_key_kind(header, path) do
+    if Keyword.fetch!(header, :kind) == :wasm, do: :ok, else: error(path, {:unknown_key, "route_key"})
+  end
+
+  defp parse_route_key("wasm", _path, _bindings), do: {:ok, {:wasm, %{}}}
+
+  defp parse_route_key(%{"wasm" => true} = map, path, _bindings) do
+    allowed = ["wasm" | Map.keys(@route_key_limits)]
+
+    with :ok <- keys(map, allowed, path),
+         {:ok, limits} <-
+           map
+           |> Map.delete("wasm")
+           |> Enum.reduce_while({:ok, %{}}, &put_route_key_limit(&1, &2, path)) do
+      {:ok, {:wasm, limits}}
+    end
+  end
+
+  defp parse_route_key(%{"wasm" => _}, path, _bindings),
+    do: expected(path ++ ["wasm"], "true")
+
+  defp parse_route_key(%{} = map, path, bindings) do
+    with :ok <- keys(map, ~w(namespace from partition_from consistency), path),
+         {:ok, spec} <- parse_declarative_route_key(map, path, bindings) do
+      {:ok, {:declarative, spec}}
+    end
+  end
+
+  defp parse_route_key(_, path, _bindings),
+    do: expected(path, ~s("wasm", {"wasm": true, ...}, or a declarative {"namespace", "from"} object))
+
+  defp parse_declarative_route_key(map, path, bindings) do
+    with {:ok, ns} <- required(map, "namespace", path, &route_key_namespace(&1, &2, bindings[:cells])),
+         {:ok, from} <- required(map, "from", path, &extractor/2),
+         {:ok, partition_from} <- optional(map, "partition_from", nil, path, &extractor/2),
+         :ok <- validate_route_key_partition(ns, partition_from, bindings[:partitions], path),
+         {:ok, consistency} <- optional(map, "consistency", :strong, path, &route_key_consistency/2) do
+      {:ok, %{namespace: ns, from: from, partition_from: partition_from, consistency: consistency}}
+    end
+  end
+
+  defp put_route_key_limit({key, value}, {:ok, acc}, _path) when is_integer(value) and value > 0,
+    do: {:cont, {:ok, Map.put(acc, Map.fetch!(@route_key_limits, key), value)}}
+
+  defp put_route_key_limit({key, _value}, _acc, path),
+    do: {:halt, expected(path ++ [key], "a positive integer")}
+
+  defp route_key_namespace(ns, path, cells) do
+    if is_binary(ns) and is_map_key(cells, ns),
+      do: {:ok, ns},
+      else: expected(path, "a namespace granted in bindings.cells")
+  end
+
+  defp validate_route_key_partition(ns, nil, partitions, path) do
+    if is_map_key(partitions, ns),
+      do: error(path ++ ["partition_from"], :required),
+      else: :ok
+  end
+
+  defp validate_route_key_partition(ns, _extractor, partitions, path) do
+    if is_map_key(partitions, ns),
+      do: :ok,
+      else: expected(path ++ ["partition_from"], "omitted because namespace #{inspect(ns)} is not partitioned")
+  end
+
+  defp extractor(%{"path_segment" => index} = map, path) when map_size(map) == 1 do
+    if is_integer(index) and index >= 0,
+      do: {:ok, {:path_segment, index}},
+      else: expected(path ++ ["path_segment"], "a non-negative integer")
+  end
+
+  defp extractor(%{"query" => name} = map, path) when map_size(map) == 1 do
+    if is_binary(name) and name != "",
+      do: {:ok, {:query, name}},
+      else: expected(path ++ ["query"], "a non-empty query parameter name")
+  end
+
+  defp extractor(%{"header" => name} = map, path) when map_size(map) == 1 do
+    if is_binary(name) and Regex.match?(@header_name, name),
+      do: {:ok, {:header, name}},
+      else: expected(path ++ ["header"], "a lowercase HTTP header name")
+  end
+
+  defp extractor(%{"static" => value} = map, path) when map_size(map) == 1 do
+    if is_binary(value) and value != "",
+      do: {:ok, {:static, value}},
+      else: expected(path ++ ["static"], "a non-empty string")
+  end
+
+  defp extractor(_, path),
+    do: expected(path, ~s(an object with one key: "path_segment", "query", "header" or "static"))
+
+  defp route_key_consistency("strong", _path), do: {:ok, :strong}
+
+  defp route_key_consistency(%{} = map, path) do
+    with :ok <- keys(map, ~w(bounded_ms methods), path),
+         {:ok, ms} <- required(map, "bounded_ms", path, &positive_integer/2),
+         {:ok, methods} <- optional(map, "methods", nil, path, &non_empty_methods/2) do
+      if methods, do: {:ok, {:bounded, ms, methods}}, else: {:ok, {:bounded, ms}}
+    end
+  end
+
+  defp route_key_consistency(_, path),
+    do: expected(path, ~s("strong" or {"bounded_ms": ms}))
+
+  defp positive_integer(value, _path) when is_integer(value) and value > 0, do: {:ok, value}
+  defp positive_integer(_, path), do: expected(path, "a positive integer")
+
+  defp non_empty_methods([_ | _] = values, path),
+    do: list(values, path, @http_method, "a non-empty list of uppercase HTTP methods")
+
+  defp non_empty_methods(_, path),
+    do: expected(path, "a non-empty list of uppercase HTTP methods")
 end

@@ -17,8 +17,9 @@ defmodule Atanor.Wasm.Native do
   crate = Path.join(root, "native/atanor_wasm")
 
   sources =
-    ["Cargo.toml", "Cargo.lock", "src/**/*", "wit/**/*"]
+    ["Cargo.toml", "Cargo.lock", "src/**/*", "wit/**/*", "wit-v2/**/*"]
     |> Enum.flat_map(&Path.wildcard(Path.join(crate, &1)))
+    |> Kernel.++(Path.wildcard(Path.join(root, "wit/**/*.wit")))
     |> Enum.filter(&File.regular?/1)
     |> Enum.sort()
 

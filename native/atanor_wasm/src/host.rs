@@ -21,9 +21,12 @@ mod atoms {
         host,
         partition,
         query,
+        query_strong,
         query_bounded,
         execute,
         batch,
+        feed_changes,
+        feed_position,
         secret,
         call,
         http,
@@ -44,9 +47,12 @@ mod atoms {
 pub enum HostOp {
     Partition,
     Query,
+    QueryStrong,
     QueryBounded,
     Execute,
     Batch,
+    FeedChanges,
+    FeedPosition,
     Secret,
     Call,
     Http,
@@ -67,9 +73,12 @@ impl HostOp {
         match self {
             Self::Partition => atoms::partition(),
             Self::Query => atoms::query(),
+            Self::QueryStrong => atoms::query_strong(),
             Self::QueryBounded => atoms::query_bounded(),
             Self::Execute => atoms::execute(),
             Self::Batch => atoms::batch(),
+            Self::FeedChanges => atoms::feed_changes(),
+            Self::FeedPosition => atoms::feed_position(),
             Self::Secret => atoms::secret(),
             Self::Call => atoms::call(),
             Self::Http => atoms::http(),
@@ -122,12 +131,21 @@ pub struct Link {
     pub pid: LocalPid,
     pub tag: u64,
     pub deadline: Instant,
+    /// When true (pure `route-key` execution), every host call is immediately
+    /// denied with `not_granted` without messaging Elixir.
+    pub empty_grants: bool,
 }
 
 impl Link {
     /// Asks Elixir to run `op`. Traps with the timeout limit when the
     /// deadline passes before the reply.
     pub async fn call(&self, op: HostOp, args: Vec<Wire>) -> wasmtime::Result<Reply> {
+        if self.empty_grants {
+            return Ok(Reply::Err {
+                kind: "not_granted".into(),
+                message: "route-key".into(),
+            });
+        }
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let id = NEXT.fetch_add(1, Relaxed);
         let (tx, rx) = oneshot::channel();
@@ -221,6 +239,10 @@ fn value(w: Wire) -> cell::Value {
         Wire::Bin(b) => match String::from_utf8(b) {
             Ok(s) => cell::Value::Text(s),
             Err(e) => cell::Value::Blob(e.into_bytes()),
+        },
+        Wire::Tuple(items) => match items.as_slice() {
+            [Wire::Atom(tag), Wire::Bin(b)] if tag == "blob" => cell::Value::Blob(b.clone()),
+            _ => cell::Value::Null,
         },
         _ => cell::Value::Null,
     }

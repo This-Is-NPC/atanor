@@ -11,10 +11,13 @@ defmodule Atanor.Dispatch do
   their own state.
 
   The callbacks are those of `Atanor.Worker`. They run according to the
-  deployment's kind. WASM workers have no routing key and no TCP; their
-  HTTP, WebSocket and alarm and job calls run their exported handlers through
-  `Atanor.Wasm`, each in a fresh instance, and return what the native
-  callbacks return (the WebSocket state is the socket id).
+  deployment's kind. WASM workers have no TCP; their HTTP, WebSocket, alarm
+  and job calls run their exported handlers through `Atanor.Wasm`, each in a
+  fresh instance, and return what the native callbacks return (the WebSocket
+  state is the socket id). A WASM worker may configure `route_key` in its
+  manifest (either declarative extraction in Elixir or an opt-in pure
+  `atanor:worker/route-key@0.2.0` export) so requests dispatch directly to the
+  cell owner.
   """
 
   alias Atanor.{
@@ -142,13 +145,7 @@ defmodule Atanor.Dispatch do
   @spec route(Env.t(), term) :: {:ok, Cell.address(), Env.consistency()} | :none | {:error, term}
   def route(%Env{deployment: %{manifest: %{kind: :native}, module: module}} = env, input) do
     if function_exported?(module, :route_key, 2) do
-      key = module.route_key(input, env)
-
-      case {input, validate(env, key)} do
-        {{:tcp, _}, {:ok, _, {:bounded, _}}} -> bad_route_key(env.deployment, key)
-        {_, {:ok, cell, _consistency} = routed} -> placeable(env, cell, routed)
-        {_, result} -> result
-      end
+      validate_routed(env, input, module.route_key(input, env))
     else
       :none
     end
@@ -156,7 +153,76 @@ defmodule Atanor.Dispatch do
     kind, reason -> crashed(env, kind, reason, __STACKTRACE__)
   end
 
+  def route(%Env{deployment: %{manifest: %{kind: :wasm, route_key: {:declarative, spec}}}} = env, %Request{} = req) do
+    validate_routed(env, req, declarative_route_key(spec, req))
+  end
+
+  def route(
+        %Env{deployment: %{manifest: %{kind: :wasm, route_key: {:wasm, rk_limits}}} = deployment} = env,
+        %Request{} = req
+      ) do
+    case Wasm.route_key(deployment, req, env, rk_limits) do
+      {:ok, key} -> validate_routed(env, req, key)
+      {:error, _} = error -> error
+    end
+  end
+
   def route(%Env{}, _input), do: :none
+
+  defp validate_routed(env, input, key) do
+    case {input, validate(env, key)} do
+      {{:tcp, _}, {:ok, _, {:bounded, _}}} -> bad_route_key(env.deployment, key)
+      {_, {:ok, cell, _consistency} = routed} -> placeable(env, cell, routed)
+      {_, result} -> result
+    end
+  end
+
+  defp declarative_route_key(spec, %Request{} = req) do
+    case extract(req, spec.from) do
+      key when is_binary(key) and key != "" ->
+        build_declarative_key(spec, req, key, resolve_consistency(spec.consistency, req.method))
+
+      _ ->
+        :none
+    end
+  end
+
+  defp build_declarative_key(%{partition_from: nil, namespace: ns}, _req, key, consistency),
+    do: {:cell, ns, key, [consistency: consistency]}
+
+  defp build_declarative_key(%{partition_from: from, namespace: ns}, req, key, consistency) do
+    case extract(req, from) do
+      pkey when is_binary(pkey) and pkey != "" -> {:cell, ns, key, pkey, [consistency: consistency]}
+      _ -> :none
+    end
+  end
+
+  defp extract(%Request{path: path}, {:path_segment, index}) do
+    path
+    |> String.split("/")
+    |> Enum.reject(&(&1 == ""))
+    |> Enum.at(index)
+  end
+
+  defp extract(%Request{query: ""}, {:query, _name}), do: nil
+
+  defp extract(%Request{query: query}, {:query, name}) do
+    query
+    |> URI.query_decoder()
+    |> Enum.find_value(fn
+      {^name, value} -> value
+      _ -> nil
+    end)
+  end
+
+  defp extract(%Request{} = req, {:header, name}), do: Request.header(req, name)
+  defp extract(%Request{}, {:static, value}), do: value
+
+  defp resolve_consistency(:strong, _method), do: :strong
+  defp resolve_consistency({:bounded, ms}, _method), do: {:bounded, ms}
+
+  defp resolve_consistency({:bounded, ms, methods}, method),
+    do: if(method in methods, do: {:bounded, ms}, else: :strong)
 
   # A key from the request that the placement cannot name is the client's mistake, not unavailability.
   defp placeable(env, cell, routed) do
@@ -794,13 +860,15 @@ defmodule Atanor.Dispatch do
   defp classify_unavailable({:foreign_store, _} = reason), do: {:error, reason}
   defp classify_unavailable(reason), do: {:error, {:unavailable, reason}}
 
-  # The error of a handler that returns, unchanged, one that a cell call gave it.
-  defp failed?({:ok, {:error, reason}}, {:job, _}, _env), do: Enum.any?(Cell.returned_errors(), &(&1 === reason))
-
-  # A guest's error cannot be matched with the errors of its cell calls: it counts as the handler's own.
-  # Only what Atanor made of the attempt (a full queue, a crash) can be an infrastructure error.
+  # A guest's error cannot be matched with the errors of its cell calls: `@0.1.0` returns
+  # `{:error, {:guest, _}}` (always an application error), while `@0.2.0` explicitly tags
+  # `{:ok, {:error, msg}}` vs `{:ok, {:infrastructure, msg}}`. Only what Atanor made of the
+  # attempt (a full queue, a crash) is reclassified here.
   defp failed?(result, {:job, _}, %Env{deployment: %{manifest: %{kind: kind}}}) when kind != :native,
     do: result in [{:error, :overloaded}, {:error, :crashed}]
+
+  # The error of a native handler that returns, unchanged, one that a cell call gave it.
+  defp failed?({:ok, {:error, reason}}, {:job, _}, _env), do: Enum.any?(Cell.returned_errors(), &(&1 === reason))
 
   defp failed?(result, _call, _env), do: failed?(result)
   defp failed?({:ok, %{status: status}}) when is_integer(status), do: status >= 500

@@ -137,7 +137,11 @@ pub async fn run_socket(
             .call_on_close(store, socket)
             .await
             .map(|()| Ok(Wire::Nil)),
-        Call::Http(_) | Call::Alarm { .. } | Call::Job { .. } | Call::Local { .. } => {
+        Call::Http(_)
+        | Call::Alarm { .. }
+        | Call::Job { .. }
+        | Call::Local { .. }
+        | Call::RouteKey(_) => {
             return Err(error("guest", Wire::text("not a socket call")));
         }
     };

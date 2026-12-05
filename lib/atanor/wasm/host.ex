@@ -10,7 +10,7 @@ defmodule Atanor.Wasm.Host do
   """
 
   alias Alambique.Tx
-  alias Atanor.{Env, Registry, Request}
+  alias Atanor.{Change, Env, Registry, Request}
 
   # Errors of Alambique's limits reach the guest as `failed("<code>: <text>")`; the codes are documented
   # in wit/cell/sql.wit (design §4.3).
@@ -52,8 +52,28 @@ defmodule Atanor.Wasm.Host do
     env |> fun.({ns, key}, sql, Enum.map(params, &param/1), []) |> rows()
   end
 
+  defp run(env, :query_strong, [ns, key, sql, params]) do
+    env |> Env.query({ns, key}, sql, Enum.map(params, &param/1), verify_lease: true) |> rows()
+  end
+
   defp run(env, :query_bounded, [ns, key, sql, params, max_lag_ms]) do
     env |> Env.query({ns, key}, sql, Enum.map(params, &param/1), consistency: {:bounded, max_lag_ms}) |> rows()
+  end
+
+  defp run(env, :feed_changes, [ns, position, limit]) do
+    with :ok <- feed_granted(env),
+         {:ok, entries, next} <- Env.changes(env, ns, position, limit) do
+      {:ok, {Enum.map(entries, &wire_feed_entry/1), next}}
+    else
+      error -> error(error)
+    end
+  end
+
+  defp run(env, :feed_position, []) do
+    case feed_granted(env) do
+      :ok -> {:ok, Env.feed_position(env, :now)}
+      error -> error(error)
+    end
   end
 
   defp run(env, :partition, [ns, key, partition_key]) do
@@ -234,6 +254,22 @@ defmodule Atanor.Wasm.Host do
 
   defp rows({:ok, result}), do: {:ok, wire_rows(result)}
   defp rows(other), do: error(other)
+
+  defp feed_granted(%Env{deployment: %{manifest: %{feed: true}}}), do: :ok
+  defp feed_granted(_env), do: {:error, {:not_granted, :feed}}
+
+  @doc false
+  @spec wire_feed_entry(Change.t() | Change.Rewind.t()) :: tuple
+  def wire_feed_entry(%Change{} = c) do
+    row = if is_nil(c.row), do: nil, else: wire_columns(c.row)
+    {:change, c.namespace, c.cell, c.table, c.op, wire_columns(c.key), row, c.txid, c.at, c.id}
+  end
+
+  def wire_feed_entry(%Change.Rewind{} = r) do
+    {:rewind, r.namespace, r.cell, r.from_txid, r.to_txid, r.txid, r.target, r.kept, r.at, r.id}
+  end
+
+  defp wire_columns(map) when is_map(map), do: Enum.sort(map)
 
   defp wire_rows(%{columns: columns, rows: rows}), do: {columns, rows}
 

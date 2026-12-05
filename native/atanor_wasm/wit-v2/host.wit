@@ -1,0 +1,16 @@
+package atanor:host-v2;
+
+/// WIT 0.2.0 host imports, kept in a separate WIT directory so `@0.1.0` and
+/// `@0.2.0` generate clean unversioned Rust module paths.
+world host {
+  import atanor:cell/sql@0.2.0;
+  import atanor:cell/feed@0.2.0;
+}
+
+world job-v2-guest {
+  export atanor:worker/job-handler@0.2.0;
+}
+
+world route-key-guest {
+  export atanor:worker/route-key@0.2.0;
+}
