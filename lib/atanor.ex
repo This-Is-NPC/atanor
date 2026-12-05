@@ -111,14 +111,18 @@ defmodule Atanor do
       needs `:ip` to be a loopback address, here and in `:dashboard`. Without this option there is no admin
       listener. It opens first: `GET /health/ready` answers 503 while the node
       loads its deployments and 200 when it serves (design §2.1).
-    * `:dashboard` - serves the read-only dashboard (design §10.1) with the
-      options of `:admin` (`:token` required, `:port` default 4002, `:ip`
-      default loopback) and `:page_size` (50 rows), `:max_page_size` (500) and
+    * `:dashboard` - serves the dashboard (design §10.1), read-only by default,
+      with the options of `:admin` (`:token` required, `:port` default 4002, `:ip`
+      default loopback) and `:page_size` (50 rows), `:max_page_size` (500),
       `:poll_ms` (5000, how often the native counters are emitted),
-      `:cookie_max_age_s` (86 400, the `Max-Age` of the session cookie) and
+      `:cookie_max_age_s` (86 400, the `Max-Age` of the session cookie),
       `:secure_cookie` (the value of `:behind_tls_proxy`; `true` adds `Secure`, for a dashboard served
-      over https by a proxy). It needs the optional dependencies listed by `Atanor.Dashboard.dependencies/0` and
-      runs once per VM.
+      over https by a proxy), and `:actions` (`false` by default; `true` enables opt-in audited operational
+      actions — unfreezing cells, requeuing or discarding dead jobs, and pausing, resuming or cancelling
+      sweep operations — each requiring a per-session scoped `cluster:admin` token and confirmation; keep
+      `false` unless behind a trusted admin boundary because the dashboard listener has no total HTTP header
+      deadline and shares its failed-token throttle per peer IP behind a proxy). It needs the optional
+      dependencies listed by `Atanor.Dashboard.dependencies/0` and runs once per VM.
     * `:detector` - the failure detector between nodes (design §8.7):
       `:interval_ms` (heartbeats, 1000), `:phi_threshold` (8), `:min_std_ms`
       (200), `:acceptable_pause_ms` (2000), `:window` (100) and `:indirect`,

@@ -42,7 +42,7 @@ children = [
 | `rebalance:` | On by default: after a node joins, each node moves the awake cells that the new node prefers. `enabled` true, `max_moves_per_s` 5 (1 to 20) and `start_delay_ms` 30 000 (how long the members must stay unchanged before the moves start) ([guide](how-to-run-a-cluster.md#what-happens-when-a-node-joins), [design §8.1](design.md#81-finding-the-owner)). |
 | `diagnostics:` | Crash breadcrumbs and reports ([guide](how-to-diagnose-a-crash.md)). |
 | `disk:` | The disk budget of `data_dir` ([below](#cells-limits-memory-and-store-requests)). |
-| `:dashboard` | The read-only dashboard ([guide](how-to-open-the-dashboard.md)). |
+| `:dashboard` | The dashboard, read-only by default, with opt-in audited operational actions (`actions: true`) ([guide](how-to-open-the-dashboard.md)). |
 
 The node holds no workers of its own. It applies the *heads* it finds in the
 store: each worker's head names the package, identified by its hash, that is
@@ -101,6 +101,7 @@ Rules:
 | `ATANOR_ADMIN_LISTEN` | `admin_listen` | `0.0.0.0:4001` | `ip:port` of the admin API. Needs the token. |
 | `ATANOR_DASHBOARD_TOKEN` | `dashboard_token` | none | The dashboard token, 32 bytes or more. Without it there is no dashboard, which needs its [dependencies](how-to-open-the-dashboard.md). |
 | `ATANOR_DASHBOARD_LISTEN` | `dashboard_listen` | `0.0.0.0:4002` | `ip:port` of the dashboard. Needs the token. |
+| `ATANOR_DASHBOARD_ACTIONS` | `dashboard_actions` | `false` | `true` enables opt-in audited operational actions (`dashboard: [actions: true]`): unfreezing cells, requeuing or discarding dead jobs, and pausing, resuming or cancelling sweep operations. Every action requires a per-session scoped `cluster:admin` token and confirmation, and writes to the admin audit log. Keep `false` (read-only) unless the dashboard sits behind a trusted admin boundary: the dashboard listener has no total HTTP header deadline ([below](#slow-clients)) and its failed-token throttle counts per peer IP, so clients behind a proxy share one limit. |
 | `ATANOR_HOSTS` | `hosts` | unset: any host | `hosts:`, the HTTP hosts each worker may claim in its routes: `worker=host,host;worker=*.domain`. `*` allows any host. A worker that is not listed claims none; an activation outside its list fails with 422 `host_not_allowed`. Unset, the node trusts every deployer and logs a warning at start ([consent](how-to-run-in-production.md#who-may-claim-what)). |
 | `ATANOR_NAMESPACES` | `namespaces` | unset: the first claimant owns a namespace | `namespaces:`, the workers that may use each cell namespace: `namespace=worker,worker;namespace=worker`. A namespace that is not listed belongs to the first worker that claims it. |
 | `ATANOR_HTTP_ALLOW` | `http_allow` | unset: any public host | `http_allow:`, the hosts each worker's manifest may list under `http.allow`, same format as `ATANOR_HOSTS`. A worker that is not listed may call none. Private addresses stay refused either way. |

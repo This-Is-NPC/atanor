@@ -1,7 +1,8 @@
 # How to open the dashboard
 
-**The question:** How do I open the read-only dashboard and see the workers,
-deployments, routes, cells, alarms, jobs and metrics of my nodes in a browser?
+**The question:** How do I open the dashboard to inspect workers,
+deployments, routes, cells, alarms, jobs and metrics in a browser, and how do I
+enable opt-in operational actions?
 
 This guide stands alone for a node of the release image. What each page
 shows is in [screens.md](screens.md).
@@ -71,8 +72,40 @@ shows is in [screens.md](screens.md).
    (Wasm native) and of Alambique (Alambique native), which the dashboard polls
    every 5 seconds.
 
-The dashboard is read-only: no page changes a deployment. Use
-[how-to-deploy-a-worker.md](how-to-deploy-a-worker.md) for that.
+The dashboard is read-only by default: no page shows action controls or mutates
+state, and deployments are always managed through
+[how-to-deploy-a-worker.md](how-to-deploy-a-worker.md).
+
+## Opt-in operational actions
+
+Set `ATANOR_DASHBOARD_ACTIONS=true` (or `dashboard: [actions: true]` in Elixir)
+to enable operational actions on the Cells and Jobs pages:
+
+- **Cells:** unfreeze a frozen cell.
+- **Jobs:** requeue or discard a dead job, and pause, resume or cancel a bulk
+  sweep operation.
+
+### Security model and risks
+
+- **Read-only by default:** when `actions` is `false` (the default), the
+  dashboard renders no action controls and rejects any direct LiveView mutation
+  event.
+- **Per-session scoped token:** enabling actions never uses the node's ambient
+  admin operator token. Each LiveView session must explicitly unlock actions
+  with a scoped `Atanor.Admin.Tokens` credential holding `cluster:admin`. The
+  token is re-validated against the metadata store on every mutation (so
+  revocation or expiry takes effect immediately) and is never written back into
+  HTML, cookies, URLs, logs or inspect output.
+- **Confirmation and audit:** every action requires an explicit confirmation
+  step in the UI before execution, calls Atanor's internal domain functions
+  directly, and writes an actor-attributed entry (token id, token name, action,
+  target, result and peer IP) to the admin audit log (`GET /audit`).
+- **Keep read-only outside a trusted admin boundary:** the dashboard listener
+  has no total HTTP header deadline ([slow clients](configuration.md#slow-clients))
+  and counts failed token attempts per connection peer address, so clients
+  behind a reverse proxy share one failed-token throttle. Keep
+  `actions: false` unless the dashboard is exposed only over loopback or behind
+  a trusted admin boundary with its own rate limits and timeouts.
 
 ## In your own application
 
@@ -93,7 +126,7 @@ by itself when they appear.
 
 ```elixir
 {Atanor, name: MyApp.Atanor, store: store, data_dir: dir,
- dashboard: [token: System.fetch_env!("ATANOR_DASHBOARD_TOKEN"), port: 4002]}
+ dashboard: [token: System.fetch_env!("ATANOR_DASHBOARD_TOKEN"), port: 4002, actions: false]}
 ```
 
 The token is required, the listener is on loopback unless you pass `ip:`, and a

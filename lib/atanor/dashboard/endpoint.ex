@@ -6,7 +6,7 @@ if Code.ensure_loaded?(Phoenix.LiveDashboard) do
     alias Atanor.Dashboard.{Auth, Router}
 
     socket("/live", Atanor.Dashboard.Socket,
-      websocket: [connect_info: [session: {__MODULE__, :session_options, []}], check_origin: :conn]
+      websocket: [connect_info: [:peer_data, session: {__MODULE__, :session_options, []}], check_origin: :conn]
     )
 
     # The cookie only says that the token was shown; its signing key is random

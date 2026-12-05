@@ -55,7 +55,7 @@ defmodule Atanor.Config.Admin do
   def dashboard!(nil, _behind_tls_proxy), do: nil
 
   def dashboard!(opts, behind_tls_proxy) do
-    extra = [:page_size, :max_page_size, :poll_ms, :cookie_max_age_s, :secure_cookie] ++ Map.keys(@throttle)
+    extra = [:page_size, :max_page_size, :poll_ms, :cookie_max_age_s, :secure_cookie, :actions] ++ Map.keys(@throttle)
     dashboard = listener!(opts, :dashboard, @dashboard_port, extra)
     settings = dashboard_settings!(opts, behind_tls_proxy)
 
@@ -120,11 +120,13 @@ defmodule Atanor.Config.Admin do
   end
 
   defp dashboard_settings!(opts, behind_tls_proxy) do
-    page_size = Keyword.get(opts, :page_size, 50)
-    max_page_size = Keyword.get(opts, :max_page_size, 500)
-    poll_ms = Keyword.get(opts, :poll_ms, 5_000)
-    cookie_max_age_s = Keyword.get(opts, :cookie_max_age_s, 86_400)
+    defaults = Defaults.dashboard()
+    page_size = Keyword.get(opts, :page_size, defaults.page_size)
+    max_page_size = Keyword.get(opts, :max_page_size, defaults.max_page_size)
+    poll_ms = Keyword.get(opts, :poll_ms, defaults.poll_ms)
+    cookie_max_age_s = Keyword.get(opts, :cookie_max_age_s, defaults.cookie_max_age_s)
     secure_cookie = Keyword.get(opts, :secure_cookie, behind_tls_proxy)
+    actions = Keyword.get(opts, :actions, defaults.actions)
 
     Validate.check!(Validate.positive_integer?(page_size), ":dashboard :page_size must be a positive integer")
     Validate.check!(Validate.positive_integer?(max_page_size), ":dashboard :max_page_size must be a positive integer")
@@ -137,13 +139,15 @@ defmodule Atanor.Config.Admin do
     )
 
     Validate.check!(is_boolean(secure_cookie), ":dashboard :secure_cookie must be true or false")
+    Validate.check!(is_boolean(actions), ":dashboard :actions must be true or false")
 
     %{
       page_size: page_size,
       max_page_size: max_page_size,
       poll_ms: poll_ms,
       cookie_max_age_s: cookie_max_age_s,
-      secure_cookie: secure_cookie
+      secure_cookie: secure_cookie,
+      actions: actions
     }
   end
 end
