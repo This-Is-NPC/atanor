@@ -2,7 +2,7 @@
 
 use std::future::Future;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
@@ -22,7 +22,7 @@ use crate::host::{self, parse_headers, HostOp, Link, ParsedResponse, Reply};
 use crate::stats;
 use crate::wire::Wire;
 
-use super::limits::{classify, elapsed_ns, error, usize_limit, Timing};
+use super::limits::{classify, elapsed_ns, error, usize_limit, CpuMeter, Timing};
 use super::{bin, text, Call, Job, State};
 
 pub struct ReqData {
@@ -229,7 +229,7 @@ pub async fn serve(
     req: &ReqData,
     mut store: Store<State>,
     cpu: Cpu,
-    cpu_start: Duration,
+    meter: &CpuMeter,
     timing: &mut Timing,
 ) -> Wire {
     let handles = match prepare_incoming(&mut store, req) {
@@ -262,7 +262,7 @@ pub async fn serve(
         c = &mut collect => First::Response(c),
     };
     drop(call);
-    timing.finish(&store, cpu, &job.limits, run0, cpu_start);
+    timing.finish(&store, cpu, &job.limits, run0, meter);
 
     let collected = match first {
         First::Guest(Err(e)) => return classify(&e, cpu),

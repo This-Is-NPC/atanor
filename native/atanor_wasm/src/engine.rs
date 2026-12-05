@@ -1,26 +1,31 @@
-//! The shared Wasmtime engine, the thread pool that runs guests and the
-//! epoch ticker.
+//! The shared Wasmtime engine, the fixed worker thread pool that runs guests,
+//! and the epoch ticker.
 //!
-//! Guests run on threads this crate owns, never on BEAM schedulers. A thread
-//! runs one guest at a time, so a runaway guest costs one pool slot until its
-//! limit stops it. The ticker is its own thread, so no guest can delay it.
+//! Guests run on `threads` pinned OS worker threads this crate owns, never on
+//! BEAM schedulers. Each worker thread runs a single-threaded Tokio `LocalSet`,
+//! so at most `threads` guests execute CPU instructions at once while waiting
+//! guests park across `.await` without holding a worker slot. Nested calls run
+//! on the same bounded pool without spawning extra OS threads and without
+//! waiting behind their callers. The ticker is its own thread, so no guest can
+//! delay it.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::future::Future;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed, Ordering::SeqCst};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
-use tokio::sync::Semaphore;
 
 use rustler::NifMap;
+use tokio::sync::Notify;
 use wasmtime::{Config, Engine, InstanceAllocationStrategy, OptLevel, PoolingAllocationConfig};
 
-use crate::admission::{Gate, Parking, Running, Slot};
-use crate::guest::{self, Job};
+use crate::admission::{Gate, Parker, Parking, Running, Slot, WorkerLoad};
+use crate::guest::{self, CpuMeter, Job};
 use crate::stats;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Cpu {
-    /// CPU time of the pool thread, checked at every epoch tick.
+    /// Active CPU slices of the pinned worker thread, checked at every epoch tick.
     Epoch,
     /// Wasmtime fuel, consumed by every instruction.
     Fuel,
@@ -28,12 +33,11 @@ pub enum Cpu {
 
 #[derive(NifMap, Clone, PartialEq)]
 pub struct Settings {
-    /// Guests that run at once; a waiting guest does not count.
+    /// Pinned OS worker threads and maximum guests executing CPU at once.
     pub threads: usize,
-    /// Calls in flight that are not waiting: the pool threads that serve them.
+    /// Calls in flight that are not waiting.
     pub max_calls: usize,
-    /// Guests that wait without holding a call slot or a pool thread. Each has its own
-    /// thread and instance slot, so this adds to `max_calls` in the pool.
+    /// Guests that wait without holding a call slot (`max_calls` / `worker_calls`).
     pub max_waiting: usize,
     /// Calls a worker's guests make to other workers, in flight at once.
     pub max_nested_calls: usize,
@@ -60,8 +64,8 @@ pub struct Runtime {
     pub engine: Engine,
     pub cpu: Cpu,
     settings: Settings,
-    queue: Arc<Queue>,
-    permits: Arc<Semaphore>,
+    queue: Arc<DispatchQueue<Job>>,
+    nested_queue: Arc<NestedQueue<Job>>,
     nested: Arc<Gate>,
 }
 
@@ -166,39 +170,37 @@ fn validate_settings(settings: &Settings) -> Result<Cpu, String> {
     Ok(cpu)
 }
 
-fn spawn_threads(
-    engine: Engine,
-    queue: &Arc<Queue>,
-    permits: &Arc<Semaphore>,
-    settings: &Settings,
-) -> Result<(), String> {
-    let tick = Duration::from_millis(settings.tick_ms);
+fn spawn_ticker(engine: Engine, tick_ms: u64) -> Result<(), String> {
+    let tick = Duration::from_millis(tick_ms);
     std::thread::Builder::new()
         .name("atanor-wasm-ticker".into())
         .spawn(move || loop {
             std::thread::sleep(tick);
             engine.increment_epoch();
         })
-        .map_err(|e| e.to_string())?;
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
 
-    let total_workers = settings
-        .max_calls
-        .checked_add(settings.max_waiting)
-        .ok_or_else(|| "worker thread count overflow".to_string())?;
-    for i in 0..total_workers {
+fn spawn_workers<T: PoolTask>(
+    threads: usize,
+    queue: &Arc<DispatchQueue<T>>,
+    nested: &Arc<NestedQueue<T>>,
+) -> Result<(), String> {
+    for i in 0..threads {
         let rt = current_thread()?;
         let queue = queue.clone();
-        let permits = permits.clone();
+        let nested = nested.clone();
         std::thread::Builder::new()
             .name(format!("atanor-wasm-{i}"))
-            .spawn(move || worker(rt, queue, permits))
+            .spawn(move || worker(rt, queue, nested))
             .map_err(|e| e.to_string())?;
     }
     Ok(())
 }
 
-/// Starts the engine, the pool and the ticker once per VM. Configuring again
-/// with the same settings is a no-op.
+/// Starts the engine, the fixed worker pool and the ticker once per VM.
+/// Configuring again with the same settings is a no-op.
 pub fn configure(settings: Settings) -> Result<(), String> {
     let cpu = validate_settings(&settings)?;
     if let Some(running) = RUNTIME.get() {
@@ -211,22 +213,24 @@ pub fn configure(settings: Settings) -> Result<(), String> {
 
     let engine = engine(cpu, &settings)?;
     let waiting = Gate::new(settings.max_waiting);
-    let queue = Arc::new(Queue::new(settings.max_calls, waiting));
-    let permits = Arc::new(Semaphore::new(settings.threads));
+    let state = Arc::new(Queue::new(settings.max_calls, waiting));
+    let queue = Arc::new(DispatchQueue::new(state));
+    let nested_queue = Arc::new(NestedQueue::new());
 
     let runtime = Runtime {
         engine: engine.clone(),
         cpu,
         settings: settings.clone(),
         queue: queue.clone(),
-        permits: permits.clone(),
+        nested_queue: nested_queue.clone(),
         nested: Gate::new(settings.max_nested_calls),
     };
     if RUNTIME.set(runtime).is_err() {
         return Ok(());
     }
 
-    spawn_threads(engine, &queue, &permits, &settings)
+    spawn_ticker(engine, settings.tick_ms)?;
+    spawn_workers(settings.threads, &queue, &nested_queue)
 }
 
 /// Whether a call may queue: the queue has room and its worker has not used its share. The share
@@ -235,20 +239,17 @@ pub fn admits(queued: usize, queue: usize, worker_queued: usize, share: usize) -
     queued < queue && worker_queued < share
 }
 
-/// Jobs waiting for a pool thread. An idle thread sleeps on the condition and a new job wakes
-/// exactly one, so a pool far larger than its load costs no wake-up chain per job.
+/// Shared concurrency accounting and wakeup signal for the pool queue.
 ///
-/// The pool has `max_waiting` threads more than `max_calls`: a job is taken only while fewer than
-/// `max_calls` calls are busy, and a call that waits is not busy, so its thread is not
-/// counted and another call may use the pool in the meantime. A job is also taken only while its
-/// worker has fewer than `worker_calls` busy calls; a job of a worker at its limit stays queued
-/// and the next one may pass it.
+/// Tracks busy (non-waiting) calls against `capacity` (`max_calls`), queued calls,
+/// and the `waiting` gate used by `Parker` to lend a call slot while a guest awaits I/O.
 pub struct Queue {
-    jobs: Mutex<VecDeque<Job>>,
-    ready: Condvar,
-    /// Calls on a pool thread that are not waiting.
+    ready: Notify,
+    /// Workers currently registered in `wait_for_work`; avoids `Notify` contention when zero.
+    sleeping: AtomicUsize,
+    /// Active calls that are not parked in `waiting`.
     busy: AtomicUsize,
-    /// Jobs in `jobs`, readable without the lock.
+    /// Jobs currently queued, readable without the queue lock.
     queued: AtomicUsize,
     capacity: usize,
     /// Where a busy call may wait without its slot (`Parker`).
@@ -258,8 +259,8 @@ pub struct Queue {
 impl Queue {
     pub fn new(capacity: usize, waiting: Arc<Gate>) -> Self {
         Queue {
-            jobs: Mutex::default(),
-            ready: Condvar::new(),
+            ready: Notify::new(),
+            sleeping: AtomicUsize::new(0),
             busy: AtomicUsize::new(0),
             queued: AtomicUsize::new(0),
             capacity,
@@ -267,44 +268,9 @@ impl Queue {
         }
     }
 
-    /// Adds a job unless `limit` are already waiting or its worker has `share` queued.
-    fn push(&self, job: Job, limit: usize, share: usize) -> bool {
-        let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
-        if !admits(jobs.len(), limit, job.pre.queued.load(SeqCst), share) {
-            return false;
-        }
-        job.pre.queued.fetch_add(1, SeqCst);
-        jobs.push_back(job);
-        self.queued.fetch_add(1, SeqCst);
-        drop(jobs);
-        self.ready.notify_one();
-        true
-    }
-
-    /// The next job whose worker has a call to spare, once fewer than `capacity` calls are busy.
-    /// The call is busy from here and holds a slot of its worker until it ends.
-    fn pop(self: &Arc<Self>) -> Job {
-        let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
-        loop {
-            if self.busy.load(SeqCst) < self.capacity {
-                let ready = jobs.iter().enumerate().find_map(|(at, job)| {
-                    let parking = Parking {
-                        waiting: self.waiting.clone(),
-                        pool: self.clone(),
-                    };
-                    job.pre.calls.enter_parkable(parking).map(|slot| (at, slot))
-                });
-                if let Some((at, slot)) = ready {
-                    if let Some(mut job) = jobs.remove(at) {
-                        job.pre.queued.fetch_sub(1, SeqCst);
-                        job.slot = Some(slot);
-                        self.queued.fetch_sub(1, SeqCst);
-                        self.busy.fetch_add(1, SeqCst);
-                        return job;
-                    }
-                }
-            }
-            jobs = self.ready.wait(jobs).unwrap_or_else(|e| e.into_inner());
+    fn wake_one(&self) {
+        if self.sleeping.load(SeqCst) > 0 {
+            self.ready.notify_one();
         }
     }
 
@@ -312,9 +278,7 @@ impl Queue {
     pub fn leave(&self) {
         self.busy.fetch_sub(1, SeqCst);
         if self.queued.load(SeqCst) > 0 {
-            // Taking the lock orders this wake-up after a thread that is about to sleep.
-            drop(self.jobs.lock().unwrap_or_else(|e| e.into_inner()));
-            self.ready.notify_one();
+            self.wake_one();
         }
     }
 
@@ -323,19 +287,305 @@ impl Queue {
         self.busy.fetch_add(1, SeqCst);
     }
 
+    fn has_potential_work(&self) -> bool {
+        self.queued.load(SeqCst) > 0 && self.busy.load(SeqCst) < self.capacity
+    }
+
     #[cfg(test)]
     pub fn busy(&self) -> usize {
         self.busy.load(SeqCst)
     }
 }
 
-fn worker(rt: tokio::runtime::Runtime, queue: Arc<Queue>, permits: Arc<Semaphore>) {
-    loop {
-        let job = queue.pop();
-        stats::QUEUED.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-        serve(&rt, permits.clone(), job);
-        queue.leave();
+struct SleepGuard<'a>(&'a Queue);
+
+impl<'a> SleepGuard<'a> {
+    fn enter(queue: &'a Queue) -> Self {
+        queue.sleeping.fetch_add(1, SeqCst);
+        Self(queue)
     }
+}
+
+impl Drop for SleepGuard<'_> {
+    fn drop(&mut self) {
+        self.0.sleeping.fetch_sub(1, SeqCst);
+    }
+}
+
+trait PoolTask: Send + 'static {
+    type PanicCtx: Send + 'static;
+    type Fut: Future<Output = ()> + Unpin + 'static;
+
+    fn worker_calls(&self) -> &Arc<Gate>;
+    fn worker_queued(&self) -> &AtomicUsize;
+    fn set_slot(&mut self, slot: Slot);
+    fn parker(&self) -> Option<Parker>;
+    fn panic_ctx(&self) -> Self::PanicCtx;
+    fn report_panic(ctx: Self::PanicCtx);
+    fn into_future(self, meter: Arc<CpuMeter>) -> Self::Fut;
+    fn on_popped(&self) {}
+}
+
+impl PoolTask for Job {
+    type PanicCtx = (rustler::LocalPid, u64);
+    type Fut = std::pin::Pin<Box<dyn Future<Output = ()>>>;
+
+    fn worker_calls(&self) -> &Arc<Gate> {
+        &self.pre.calls
+    }
+
+    fn worker_queued(&self) -> &AtomicUsize {
+        &self.pre.queued
+    }
+
+    fn set_slot(&mut self, slot: Slot) {
+        self.slot = Some(slot);
+    }
+
+    fn parker(&self) -> Option<Parker> {
+        self.slot.as_ref().and_then(Slot::parker)
+    }
+
+    fn panic_ctx(&self) -> Self::PanicCtx {
+        (self.pid, self.tag)
+    }
+
+    fn report_panic((pid, tag): Self::PanicCtx) {
+        guest::report_panic(&pid, tag);
+    }
+
+    fn into_future(self, meter: Arc<CpuMeter>) -> Self::Fut {
+        Box::pin(guest::run(self, meter))
+    }
+
+    fn on_popped(&self) {
+        stats::QUEUED.fetch_sub(1, Relaxed);
+    }
+}
+
+/// Regular queued jobs guarded by `max_calls`, `worker_calls`, `queue`, and `worker_queue`.
+struct DispatchQueue<T> {
+    state: Arc<Queue>,
+    jobs: Mutex<VecDeque<T>>,
+}
+
+impl<T: PoolTask> DispatchQueue<T> {
+    fn new(state: Arc<Queue>) -> Self {
+        Self {
+            state,
+            jobs: Mutex::default(),
+        }
+    }
+
+    /// Adds a job unless `limit` are already waiting or its worker has `share` queued.
+    fn push(&self, job: T, limit: usize, share: usize) -> bool {
+        let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        if !admits(jobs.len(), limit, job.worker_queued().load(SeqCst), share) {
+            return false;
+        }
+        job.worker_queued().fetch_add(1, SeqCst);
+        jobs.push_back(job);
+        self.state.queued.fetch_add(1, SeqCst);
+        drop(jobs);
+        self.state.wake_one();
+        true
+    }
+
+    /// Pops the next runnable job whose worker has a call slot available, returning
+    /// whether additional queued work may still be poppable by another worker.
+    fn try_pop(&self) -> Option<(T, bool)> {
+        if self.state.queued.load(SeqCst) == 0
+            || self.state.busy.load(SeqCst) >= self.state.capacity
+        {
+            return None;
+        }
+        let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        if self.state.busy.load(SeqCst) >= self.state.capacity {
+            return None;
+        }
+        let ready = jobs.iter().enumerate().find_map(|(at, job)| {
+            let parking = Parking {
+                waiting: self.state.waiting.clone(),
+                pool: self.state.clone(),
+            };
+            job.worker_calls()
+                .enter_parkable(parking)
+                .map(|slot| (at, slot))
+        });
+        let (at, slot) = ready?;
+        let mut job = jobs.remove(at)?;
+        job.worker_queued().fetch_sub(1, SeqCst);
+        job.set_slot(slot);
+        self.state.queued.fetch_sub(1, SeqCst);
+        let busy_after = self.state.busy.fetch_add(1, SeqCst) + 1;
+        let more = !jobs.is_empty() && busy_after < self.state.capacity;
+        Some((job, more))
+    }
+}
+
+/// Priority queue for nested guest-to-guest calls (bounded externally by `Runtime::nested`).
+///
+/// Nested calls bypass `DispatchQueue` and `max_calls` so a callee can never deadlock
+/// behind its waiting caller, and they run on the same `threads` pinned workers.
+struct NestedQueue<T> {
+    jobs: Mutex<VecDeque<T>>,
+    pending: AtomicUsize,
+    ready: Notify,
+}
+
+impl<T> NestedQueue<T> {
+    fn new() -> Self {
+        Self {
+            jobs: Mutex::default(),
+            pending: AtomicUsize::new(0),
+            ready: Notify::new(),
+        }
+    }
+
+    fn push(&self, job: T, regular: &Queue) {
+        let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        jobs.push_back(job);
+        self.pending.fetch_add(1, SeqCst);
+        drop(jobs);
+        // Wake an idle worker immediately if one is sleeping, and a busy worker otherwise.
+        regular.wake_one();
+        self.ready.notify_one();
+    }
+
+    fn try_pop(&self) -> Option<(T, bool)> {
+        if self.pending.load(SeqCst) == 0 {
+            return None;
+        }
+        let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        let job = jobs.pop_front()?;
+        let prev = self.pending.fetch_sub(1, SeqCst);
+        Some((job, prev > 1))
+    }
+
+    fn has_pending(&self) -> bool {
+        self.pending.load(SeqCst) > 0
+    }
+}
+
+struct BusyGuard(Arc<Queue>);
+
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        self.0.leave();
+    }
+}
+
+fn spawn_task<T: PoolTask>(job: T, queue: Option<Arc<Queue>>, load: WorkerLoad) {
+    let panic_ctx = job.panic_ctx();
+    let parker = job.parker();
+    let meter = Arc::new(CpuMeter::new());
+    let running = Running::new(parker, meter.clone(), load, job.into_future(meter));
+    tokio::task::spawn_local(async move {
+        let busy = queue.map(BusyGuard);
+        let result = running.await;
+        drop(busy);
+        if result.is_err() {
+            T::report_panic(panic_ctx);
+        }
+    });
+}
+
+fn try_drain_nested<T: PoolTask>(
+    queue: &Arc<DispatchQueue<T>>,
+    nested: &Arc<NestedQueue<T>>,
+    load: &WorkerLoad,
+) -> bool {
+    let Some((job, more)) = nested.try_pop() else {
+        return false;
+    };
+    if more {
+        queue.state.wake_one();
+        nested.ready.notify_one();
+    }
+    spawn_task(job, None, load.clone());
+    true
+}
+
+fn try_drain_regular<T: PoolTask>(queue: &Arc<DispatchQueue<T>>, load: &WorkerLoad) -> bool {
+    let Some((job, more)) = queue.try_pop() else {
+        return false;
+    };
+    job.on_popped();
+    if more {
+        queue.state.wake_one();
+    }
+    spawn_task(job, Some(queue.state.clone()), load.clone());
+    true
+}
+
+async fn wait_for_work<T: PoolTask>(
+    queue: &Arc<DispatchQueue<T>>,
+    nested: &Arc<NestedQueue<T>>,
+    load: &WorkerLoad,
+) {
+    let _sleep = SleepGuard::enter(&queue.state);
+    let notified = queue.state.ready.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+
+    if try_drain_nested(queue, nested, load) || try_drain_regular(queue, load) {
+        drop(_sleep);
+        tokio::task::yield_now().await;
+        return;
+    }
+    notified.await;
+    drop(_sleep);
+    // If a parked task on this thread woke and became CPU-active before we exited,
+    // forward the wakeup so an idle sibling worker picks up the queued work.
+    if load.active() > 0 && (queue.state.has_potential_work() || nested.has_pending()) {
+        queue.state.wake_one();
+    }
+}
+
+async fn wait_while_busy<T: PoolTask>(nested: &Arc<NestedQueue<T>>, load: &WorkerLoad) {
+    let free = load.free_notify().notified();
+    let nest = nested.ready.notified();
+    tokio::pin!(free);
+    tokio::pin!(nest);
+    free.as_mut().enable();
+    nest.as_mut().enable();
+
+    if load.active() == 0 || nested.has_pending() {
+        return;
+    }
+    tokio::select! {
+        biased;
+        () = nest => {}
+        () = free => {}
+    }
+}
+
+async fn pump<T: PoolTask>(queue: Arc<DispatchQueue<T>>, nested: Arc<NestedQueue<T>>) {
+    let load = WorkerLoad::new();
+    loop {
+        if try_drain_nested(&queue, &nested, &load) {
+            tokio::task::yield_now().await;
+            continue;
+        }
+        if load.active() == 0 {
+            if try_drain_regular(&queue, &load) {
+                tokio::task::yield_now().await;
+                continue;
+            }
+            wait_for_work(&queue, &nested, &load).await;
+        } else {
+            wait_while_busy(&nested, &load).await;
+        }
+    }
+}
+
+fn worker<T: PoolTask>(
+    rt: tokio::runtime::Runtime,
+    queue: Arc<DispatchQueue<T>>,
+    nested: Arc<NestedQueue<T>>,
+) {
+    let local = tokio::task::LocalSet::new();
+    rt.block_on(local.run_until(pump(queue, nested)));
 }
 
 fn current_thread() -> Result<tokio::runtime::Runtime, String> {
@@ -343,20 +593,6 @@ fn current_thread() -> Result<tokio::runtime::Runtime, String> {
         .enable_all()
         .build()
         .map_err(|e| e.to_string())
-}
-
-/// Runs one call to its end. The guest runs only while it holds one of the `threads` permits.
-fn serve(rt: &tokio::runtime::Runtime, permits: Arc<Semaphore>, job: Job) {
-    let (pid, tag) = (job.pid, job.tag);
-    let parker = job.slot.as_ref().and_then(Slot::parker);
-    if !survives(|| rt.block_on(Running::new(permits, parker, guest::run(job)))) {
-        guest::report_panic(&pid, tag);
-    }
-}
-
-/// Runs `f`; false when it panicked. A pool thread must outlive a panic, or the pool shrinks for good.
-fn survives(f: impl FnOnce()) -> bool {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_ok()
 }
 
 /// Why a call was refused.
@@ -369,9 +605,9 @@ pub enum Refusal {
 }
 
 /// Admits a call and queues it, or refuses it so overload is visible to callers. A queued call waits
-/// for a pool thread and for its worker to have a call to spare (`worker_calls`; see `Queue`). A call that
-/// a guest made to another worker gets a thread of its own, up to `max_nested_calls`: its caller
-/// is waiting for it, so it cannot wait for a pool thread behind its caller.
+/// for a worker and for its worker deployment to have a call slot to spare (`worker_calls`).
+/// A call that a guest made to another worker bypasses the regular queue (up to `max_nested_calls`)
+/// and runs on the same bounded pool, so it never deadlocks behind its waiting caller.
 pub fn submit(mut job: Job) -> Result<(), Refusal> {
     let runtime = runtime().ok_or(Refusal::QueueFull)?;
     if job.limits.nested {
@@ -380,27 +616,17 @@ pub fn submit(mut job: Job) -> Result<(), Refusal> {
             return Err(Refusal::NestedCalls);
         };
         job.slot = Some(slot);
-        let Ok(rt) = current_thread() else {
-            stats::bump(&stats::REJECTED);
-            return Err(Refusal::NestedCalls);
-        };
-        let permits = runtime.permits.clone();
-        let spawned = std::thread::Builder::new()
-            .name("atanor-wasm-nested".into())
-            .spawn(move || serve(&rt, permits, job));
-        return spawned.map(|_| ()).map_err(|_| {
-            stats::bump(&stats::REJECTED);
-            Refusal::NestedCalls
-        });
+        runtime.nested_queue.push(job, &runtime.queue.state);
+        return Ok(());
     }
-    stats::QUEUED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    stats::QUEUED.fetch_add(1, Relaxed);
     if runtime
         .queue
         .push(job, runtime.settings.queue, runtime.settings.worker_queue)
     {
         Ok(())
     } else {
-        stats::QUEUED.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        stats::QUEUED.fetch_sub(1, Relaxed);
         stats::bump(&stats::REJECTED);
         Err(Refusal::QueueFull)
     }
@@ -428,6 +654,7 @@ pub fn test_settings() -> Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc;
 
     #[test]
     fn configuring_again_needs_the_same_settings() {
@@ -482,12 +709,6 @@ mod tests {
     }
 
     #[test]
-    fn a_panic_is_contained() {
-        assert!(survives(|| ()));
-        assert!(!survives(|| panic!("on purpose")));
-    }
-
-    #[test]
     fn bad_settings_are_refused() {
         let ok = test_settings();
         assert!(configure(Settings {
@@ -496,5 +717,223 @@ mod tests {
         })
         .is_err());
         assert!(configure(Settings { threads: 0, ..ok }).is_err());
+    }
+
+    type BoxFuture = std::pin::Pin<Box<dyn Future<Output = ()>>>;
+    type TaskFn = Box<dyn FnOnce(Option<Slot>, Arc<CpuMeter>) -> BoxFuture + Send>;
+
+    struct TestTask {
+        calls: Arc<Gate>,
+        queued: Arc<AtomicUsize>,
+        slot: Option<Slot>,
+        panicked: Option<mpsc::Sender<()>>,
+        run: TaskFn,
+    }
+
+    impl PoolTask for TestTask {
+        type PanicCtx = Option<mpsc::Sender<()>>;
+        type Fut = BoxFuture;
+
+        fn worker_calls(&self) -> &Arc<Gate> {
+            &self.calls
+        }
+
+        fn worker_queued(&self) -> &AtomicUsize {
+            &self.queued
+        }
+
+        fn set_slot(&mut self, slot: Slot) {
+            self.slot = Some(slot);
+        }
+
+        fn parker(&self) -> Option<Parker> {
+            self.slot.as_ref().and_then(Slot::parker)
+        }
+
+        fn panic_ctx(&self) -> Self::PanicCtx {
+            self.panicked.clone()
+        }
+
+        fn report_panic(ctx: Self::PanicCtx) {
+            if let Some(tx) = ctx {
+                let _ = tx.send(());
+            }
+        }
+
+        fn into_future(self, meter: Arc<CpuMeter>) -> BoxFuture {
+            (self.run)(self.slot, meter)
+        }
+    }
+
+    fn test_pool(
+        threads: usize,
+        max_calls: usize,
+        max_waiting: usize,
+    ) -> (Arc<DispatchQueue<TestTask>>, Arc<NestedQueue<TestTask>>) {
+        let waiting = Gate::new(max_waiting);
+        let state = Arc::new(Queue::new(max_calls, waiting));
+        let queue = Arc::new(DispatchQueue::new(state));
+        let nested = Arc::new(NestedQueue::new());
+        spawn_workers(threads, &queue, &nested).unwrap();
+        (queue, nested)
+    }
+
+    fn make_task(
+        calls: &Arc<Gate>,
+        queued: &Arc<AtomicUsize>,
+        slot: Option<Slot>,
+        panicked: Option<mpsc::Sender<()>>,
+        run: impl FnOnce(Option<Slot>, Arc<CpuMeter>) -> BoxFuture + Send + 'static,
+    ) -> TestTask {
+        TestTask {
+            calls: calls.clone(),
+            queued: queued.clone(),
+            slot,
+            panicked,
+            run: Box::new(run),
+        }
+    }
+
+    fn wait_until(cond: impl Fn() -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !cond() && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn worker_panic_is_isolated_and_pool_keeps_serving() {
+        let (queue, _nested) = test_pool(1, 1, 1);
+        let calls = Gate::new(1);
+        let queued = Arc::new(AtomicUsize::new(0));
+        let (panic_tx, panic_rx) = mpsc::channel();
+
+        let panicker = make_task(&calls, &queued, None, Some(panic_tx), |slot, _meter| {
+            Box::pin(async move {
+                let _slot = slot;
+                panic!("intentional worker panic");
+            })
+        });
+        assert!(queue.push(panicker, 4, 4));
+        panic_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("panic was not reported");
+
+        // Follow-up job must succeed on the same single worker thread and slot counts must stay clean.
+        let (ok_tx, ok_rx) = mpsc::channel();
+        let followup = make_task(&calls, &queued, None, None, move |slot, _meter| {
+            Box::pin(async move {
+                drop(slot);
+                let _ = ok_tx.send(77usize);
+            })
+        });
+        assert!(queue.push(followup, 4, 4));
+        assert_eq!(ok_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 77);
+        wait_until(|| queue.state.busy() == 0);
+        assert_eq!(queue.state.busy(), 0);
+        assert_eq!(calls.held(), 0);
+    }
+
+    #[test]
+    fn nested_call_never_deadlocks_on_single_worker_thread_even_when_waiting_is_full() {
+        // 1 OS worker thread, max_calls = 1, max_waiting = 1, max_nested_calls = 1.
+        let (queue, nested) = test_pool(1, 1, 1);
+        let calls = Gate::new(1);
+        let queued = Arc::new(AtomicUsize::new(0));
+        let nested_gate = Gate::new(1);
+
+        // Occupy the sole `max_waiting` slot with a sleeping task first.
+        let (sleep_tx, sleep_rx) = mpsc::channel();
+        let (wake_tx, wake_rx) = tokio::sync::oneshot::channel::<()>();
+        let sleeper = make_task(&calls, &queued, None, None, move |slot, _meter| {
+            Box::pin(async move {
+                let _slot = slot;
+                let _ = sleep_tx.send(());
+                let _ = wake_rx.await;
+            })
+        });
+        assert!(queue.push(sleeper, 4, 4));
+        sleep_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        wait_until(|| queue.state.waiting.held() == 1);
+        assert_eq!(queue.state.waiting.held(), 1);
+
+        // Submit a caller holding the sole `max_calls` slot that invokes a nested callee.
+        let (done_tx, done_rx) = mpsc::channel();
+        let (n_q, q_state) = (nested.clone(), queue.state.clone());
+        let (c_calls, c_queued) = (calls.clone(), queued.clone());
+        let caller = make_task(&calls, &queued, None, None, move |slot, _meter| {
+            Box::pin(async move {
+                let _slot = slot;
+                let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+                let callee = make_task(
+                    &c_calls,
+                    &c_queued,
+                    nested_gate.enter(),
+                    None,
+                    move |c_slot, _| {
+                        Box::pin(async move {
+                            let _ = reply_tx.send("pong");
+                            drop(c_slot);
+                        })
+                    },
+                );
+                n_q.push(callee, &q_state);
+                let _ = done_tx.send(reply_rx.await.unwrap());
+            })
+        });
+        assert!(queue.push(caller, 4, 4));
+        assert_eq!(
+            done_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            "pong"
+        );
+        let _ = wake_tx.send(());
+    }
+
+    #[test]
+    fn nested_call_runs_while_single_worker_thread_cooperatively_yields() {
+        let (queue, nested) = test_pool(1, 1, 1);
+        let calls = Gate::new(1);
+        let queued = Arc::new(AtomicUsize::new(0));
+        let nested_gate = Gate::new(1);
+
+        let (spinning_tx, spinning_rx) = mpsc::channel();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_for_spinner = stop_flag.clone();
+
+        let spinner = make_task(&calls, &queued, None, None, move |slot, meter| {
+            Box::pin(async move {
+                let _slot = slot;
+                let _ = spinning_tx.send(());
+                while !stop_for_spinner.load(Relaxed) {
+                    meter.mark_yielded();
+                    tokio::task::yield_now().await;
+                }
+                let _ = stop_rx.await;
+            })
+        });
+        assert!(queue.push(spinner, 4, 4));
+        spinning_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let (nested_tx, nested_rx) = mpsc::channel();
+        let callee = make_task(
+            &calls,
+            &queued,
+            nested_gate.enter(),
+            None,
+            move |slot, _| {
+                Box::pin(async move {
+                    drop(slot);
+                    let _ = nested_tx.send("nested_ok");
+                })
+            },
+        );
+        nested.push(callee, &queue.state);
+        assert_eq!(
+            nested_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            "nested_ok"
+        );
+        stop_flag.store(true, Relaxed);
+        let _ = stop_tx.send(());
     }
 }

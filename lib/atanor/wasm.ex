@@ -17,22 +17,25 @@ defmodule Atanor.Wasm do
   Application environment `:atanor, :wasm`, read when the first instance
   starts and fixed for the VM:
 
-    * `:threads` - guests that run at once (default: the logical processors,
-      at most the CPU quota of the container, rounded up).
-      A guest that waits (sleeps, polls, waits for a host call, an outbound
-      response or a worker it called) does not count.
-    * `:max_calls` - calls in flight that are not waiting: the threads of the
-      pool (default: 4 per thread, at least `:threads`).
-    * `:max_waiting` - guests that wait without holding a call slot or a pool
-      thread, so they do not count against `:max_calls` or `:worker_calls`
-      (default: what the node's memory fits, `waiting_budget / waiting_bytes`, 1 to 256,
-      see `Atanor.Memory`; 2 per thread when the node has no memory limit). The settings are fixed
-      for the VM by the first node that starts, so the limit of that node derives them. Each has a thread and an instance slot of its
-      own; a guest that waits above this number keeps its slot, as it would
-      without the setting.
+    * `:threads` - pinned OS worker threads and guests that execute CPU at once
+      (default: the logical processors, at most the CPU quota of the container,
+      rounded up). A guest that waits (sleeps, polls, waits for a host call, an
+      outbound response or a worker it called) parks on its worker's `LocalSet`
+      and does not count.
+    * `:max_calls` - calls in flight that are not waiting (default: 4 per thread,
+      at least `:threads`).
+    * `:max_waiting` - guests that wait without holding a call slot, so they do
+      not count against `:max_calls` or `:worker_calls` (default: what the node's
+      memory fits, `waiting_budget / waiting_bytes`, 1 to 256, see `Atanor.Memory`;
+      2 per thread when the node has no memory limit). The settings are fixed for
+      the VM by the first node that starts, so the limit of that node derives them.
+      Each holds an instance slot of its own and parks on a worker thread without
+      spawning an extra OS thread; a guest that waits above this number keeps its
+      call slot, as it would without the setting.
     * `:max_nested_calls` - calls that guests make to other workers, in flight
-      at once. They run on threads of their own, so they never wait for a pool
-      thread behind their callers (default: 1 per thread).
+      at once. They skip the regular queue and run on the same bounded worker
+      pool with priority, so they never deadlock behind their callers (default:
+      1 per thread).
     * `:worker_calls` - busy calls of one deployment at once, waiting guests excepted. A call
       of a deployment at its limit stays queued and a call of another deployment may pass it, so a busy
       worker cannot take every thread (default: three quarters of `:max_calls`, at least 1).
