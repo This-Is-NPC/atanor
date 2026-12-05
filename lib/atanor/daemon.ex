@@ -99,7 +99,19 @@ defmodule Atanor.Daemon do
     {"ATANOR_WAL_LIMIT", :bytes,
      "The bytes of write-ahead log a node may hold. Default: derived from the disk budget."},
     {"ATANOR_RELEASE", :string, "The release id. Default `atanor-<version>`."},
+    {"ATANOR_PRESET", :preset,
+     "Alambique option preset (`alambique: [preset:]`): `high_density`, `low_latency` or `low_memory`. Default: unset."},
     {"ATANOR_LEASE_TTL_MS", :integer, "The cell lease time to live. Default: Alambique's."},
+    {"ATANOR_AWAKE_IDLE_CACHE_AFTER_MS", :integer,
+     "Idle milliseconds before an awake cell shrinks its SQLite page cache (`awake: [idle_cache_after_ms:]`). Default: unset (or the preset's)."},
+    {"ATANOR_AWAKE_IDLE_CLOSE_AFTER_MS", :integer,
+     "Idle milliseconds before an awake cell closes its SQLite connection (`awake: [idle_close_after_ms:]`). Default: unset (or the preset's)."},
+    {"ATANOR_SQL_LOCKING_MODE", :locking_mode,
+     "SQLite locking mode of cells (`sql: [locking_mode:]`): `normal` or `exclusive` (`exclusive` needs `lazy_restore` off). Default: `normal`."},
+    {"ATANOR_FEED_HAND_OVER", :feed_hand_over,
+     "How captured change-feed rows are handed to the publisher (`feed: [hand_over:]`): `cell`, `sender` or `native`. Default: `cell`."},
+    {"ATANOR_FEED_READER_CLOSE", :feed_reader_close,
+     "When the feed sender closes its reader connection (`feed: [reader_close:]`, only with `hand_over: :sender`): `after_read` or `after_burst`. Default: `after_read`."},
     {"ATANOR_S3_POOL_SIZE", :integer,
      "The connections the S3 store may hold open at once (`pool_size:` of the store). Default: Alambique's, 256."},
     {"ATANOR_S3_POOL_TIMEOUT_MS", :integer,
@@ -116,6 +128,10 @@ defmodule Atanor.Daemon do
      "The passes added to it for a cell at its cap (`compaction: [urgent_concurrency:]`). Default: Alambique's, 4."},
     {"ATANOR_LAZY_RESTORE_MIN_BYTES", :bytes,
      "The size from which a cell's files are restored lazily, page by page (`lazy_restore: [min_bytes:]`); 0 makes every restore lazy. Default: Alambique's, 4 MiB."},
+    {"ATANOR_LAZY_RESTORE_MODE", :lazy_restore_mode,
+     "How lazy restore hydrates cells (`lazy_restore: [mode:]`): `ranged` or `whole`. Default: `ranged`."},
+    {"ATANOR_LAZY_RESTORE_PAGE_SIDECAR", :boolean,
+     "Whether writers publish `.pages` page-hash sidecars for verified ranged restores (`lazy_restore: [page_sidecar:]`). Default: false."},
     {"ATANOR_SHUTDOWN_MS", :integer, "The bound of a whole drain (`stop.shutdown_ms`). Default 75000."},
     {"ATANOR_DRAIN_TIMEOUT_MS", :integer, "The bound of one cell's handoff in a drain. Default 15000."},
     {"ATANOR_DRAIN_CONCURRENCY", :integer, "The cells handed off at once in a drain. Default 64."},
@@ -153,13 +169,29 @@ defmodule Atanor.Daemon do
   @secrets for {name, type, _} <- @keys, type in [:secret, :token], do: name
   @boot for {name, :boot, _} <- @keys, do: name
   @store_key "ATANOR_STORE"
-  # The `alambique: [compaction: [...]]` option each variable sets.
+  # The `alambique:` option groups that daemon variables populate.
+  @awake_keys [
+    idle_cache_after_ms: "ATANOR_AWAKE_IDLE_CACHE_AFTER_MS",
+    idle_close_after_ms: "ATANOR_AWAKE_IDLE_CLOSE_AFTER_MS"
+  ]
+  @sql_keys [
+    locking_mode: "ATANOR_SQL_LOCKING_MODE"
+  ]
+  @feed_keys [
+    hand_over: "ATANOR_FEED_HAND_OVER",
+    reader_close: "ATANOR_FEED_READER_CLOSE"
+  ]
   @compaction_keys [
     hold_bytes: "ATANOR_COMPACTION_HOLD_BYTES",
     concurrency: "ATANOR_COMPACTION_CONCURRENCY",
     urgent_concurrency: "ATANOR_COMPACTION_URGENT_CONCURRENCY",
     merge_concurrency: "ATANOR_COMPACTION_MERGE_CONCURRENCY",
     release_concurrency: "ATANOR_COMPACTION_RELEASE_CONCURRENCY"
+  ]
+  @lazy_restore_keys [
+    min_bytes: "ATANOR_LAZY_RESTORE_MIN_BYTES",
+    mode: "ATANOR_LAZY_RESTORE_MODE",
+    page_sidecar: "ATANOR_LAZY_RESTORE_PAGE_SIDECAR"
   ]
   # The path of the file, read before the loader runs.
   @config_var "ATANOR_CONFIG"
@@ -508,6 +540,28 @@ defmodule Atanor.Daemon do
   defp parse(:boolean, text) when text in ["true", "false"], do: {:ok, text == "true"}
   defp parse(:boolean, _text), do: {:error, "must be true or false"}
 
+  defp parse(:preset, "high_density"), do: {:ok, :high_density}
+  defp parse(:preset, "low_latency"), do: {:ok, :low_latency}
+  defp parse(:preset, "low_memory"), do: {:ok, :low_memory}
+  defp parse(:preset, _text), do: {:error, "must be high_density, low_latency or low_memory"}
+
+  defp parse(:locking_mode, "normal"), do: {:ok, :normal}
+  defp parse(:locking_mode, "exclusive"), do: {:ok, :exclusive}
+  defp parse(:locking_mode, _text), do: {:error, "must be normal or exclusive"}
+
+  defp parse(:lazy_restore_mode, "ranged"), do: {:ok, :ranged}
+  defp parse(:lazy_restore_mode, "whole"), do: {:ok, :whole}
+  defp parse(:lazy_restore_mode, _text), do: {:error, "must be ranged or whole"}
+
+  defp parse(:feed_hand_over, "cell"), do: {:ok, :cell}
+  defp parse(:feed_hand_over, "sender"), do: {:ok, :sender}
+  defp parse(:feed_hand_over, "native"), do: {:ok, :native}
+  defp parse(:feed_hand_over, _text), do: {:error, "must be cell, sender or native"}
+
+  defp parse(:feed_reader_close, "after_read"), do: {:ok, :after_read}
+  defp parse(:feed_reader_close, "after_burst"), do: {:ok, :after_burst}
+  defp parse(:feed_reader_close, _text), do: {:error, "must be after_read or after_burst"}
+
   defp parse(:integer, text) do
     if text =~ ~r/\A[0-9]+\z/, do: {:ok, String.to_integer(text)}, else: {:error, "must be a non-negative integer"}
   end
@@ -605,16 +659,15 @@ defmodule Atanor.Daemon do
       |> put_group(:memory, limit_bytes: v["ATANOR_MEMORY_LIMIT"])
       |> put_group(:disk, max_bytes: v["ATANOR_DISK_LIMIT"])
       |> put_group(:alambique,
+        preset: v["ATANOR_PRESET"],
         lease_ttl_ms: v["ATANOR_LEASE_TTL_MS"],
         node_id: v["ATANOR_NODE_ID"],
+        awake: take_keys(v, @awake_keys),
+        sql: take_keys(v, @sql_keys),
+        feed: take_keys(v, @feed_keys),
         wal: for(bytes <- [v["ATANOR_WAL_LIMIT"]], bytes, do: {:max_bytes, bytes}),
-        compaction:
-          for(
-            {key, name} <- @compaction_keys,
-            value = v[name],
-            do: {key, value}
-          ),
-        lazy_restore: for(bytes <- [v["ATANOR_LAZY_RESTORE_MIN_BYTES"]], bytes, do: {:min_bytes, bytes}),
+        compaction: take_keys(v, @compaction_keys),
+        lazy_restore: take_keys(v, @lazy_restore_keys),
         registry: registry(v, advertise)
       )
       |> put_group(:stop,
@@ -686,6 +739,10 @@ defmodule Atanor.Daemon do
       [] -> opts
       group -> opts ++ [{key, group}]
     end
+  end
+
+  defp take_keys(v, keys) do
+    for {key, name} <- keys, Map.has_key?(v, name), do: {key, v[name]}
   end
 
   defp effective(parsed, env) do

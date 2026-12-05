@@ -302,4 +302,185 @@ defmodule Atanor.AlambiqueLimitsConfigTest do
       assert_raise ArgumentError, message, fn -> build(bad) end
     end
   end
+
+  defmodule FakeKeyProvider do
+    @behaviour Alambique.KeyProvider
+
+    @impl true
+    def fetch_key(_cfg, _cell), do: {:ok, {"k1", :binary.copy(<<1>>, 32)}}
+
+    @impl true
+    def fetch_key(_cfg, _cell, "k1"), do: {:ok, :binary.copy(<<1>>, 32)}
+  end
+
+  def sample_cell_options(_cell), do: [cache_kib: 128]
+  def sample_cell_options(_cell, _extra), do: [cache_kib: 128]
+
+  test "presets and node resource budgets are validated and passed through" do
+    for preset <- [:high_density, :low_latency, :low_memory, nil] do
+      config = build(preset: preset)
+      assert config.alambique_opts[:preset] == preset
+      assert Alambique.Config.build(config.alambique_opts).preset == preset
+    end
+
+    config =
+      Config.build(
+        name: :budget_passthrough,
+        store: {AlambiqueTestkit.MemoryStore, %{}},
+        data_dir: System.tmp_dir!(),
+        port: 0,
+        memory: [limit_bytes: 512_000_000, current_path: "/nonexistent/memory.current"],
+        disk: [max_bytes: 2_000_000_000],
+        alambique: [memory_budget_bytes: 256_000_000, disk_budget_bytes: 1_000_000_000]
+      )
+
+    assert config.alambique_opts[:memory_budget_bytes] == 256_000_000
+    assert config.alambique_opts[:disk_budget_bytes] == 1_000_000_000
+    assert config.memory.awake_source == :option
+    # Explicit Alambique budgets are not overridden by Atanor's derived awake/wal/local_cache defaults.
+    refute Keyword.has_key?(config.alambique_opts, :awake)
+    refute Keyword.has_key?(config.alambique_opts, :wal)
+    refute Keyword.has_key?(config.alambique_opts, :local_cache)
+    built = Alambique.Config.build(config.alambique_opts)
+    assert built.memory_budget_bytes == 256_000_000
+    assert built.disk_budget_bytes == 1_000_000_000
+
+    # Preset defaults are respected by cross-option validation.
+    assert Alambique.Config.build(
+             build(preset: :low_latency, awake: [idle_cache_after_ms: 10_000, idle_cache_kib: 1_024]).alambique_opts
+           )
+
+    assert Alambique.Config.build(build(preset: :low_latency, sql: [locking_mode: :exclusive]).alambique_opts)
+
+    for bad <- [
+          [preset: :turbo],
+          [preset: "high_density"],
+          [memory_budget_bytes: 0],
+          [memory_budget_bytes: -1],
+          [memory_budget_bytes: "256m"],
+          [disk_budget_bytes: 0],
+          [disk_budget_bytes: 1.5],
+          # low_memory sets idle_timeout_ms: 30_000 and idle_close_after_ms: 15_000
+          [preset: :low_memory, awake: [idle_cache_after_ms: 35_000]],
+          [preset: :low_memory, idle_timeout_ms: 10_000],
+          # high_density keeps lazy_restore enabled and idle_close_after_ms: 45_000
+          [preset: :high_density, sql: [locking_mode: :exclusive]]
+        ] do
+      assert_raise ArgumentError, ~r/:alambique/, fn -> build(bad) end
+    end
+  end
+
+  test "awake idle_close_after_ms, lookaside and per-cell clamps are validated" do
+    awake = [
+      cache_kib: 512,
+      idle_cache_after_ms: 10_000,
+      idle_close_after_ms: 20_000,
+      lookaside_bytes: 256,
+      lookaside_count: 8,
+      cell_cache_kib_max: 1_024,
+      cell_idle_timeout_ms_min: 5_000,
+      cell_idle_timeout_ms_max: 600_000
+    ]
+
+    config = build(idle_timeout_ms: 60_000, awake: awake)
+    assert Keyword.take(config.alambique_opts[:awake], Keyword.keys(awake)) |> Enum.sort() == Enum.sort(awake)
+    assert Alambique.Config.build(config.alambique_opts).awake.idle_close_after_ms == 20_000
+    assert Alambique.Config.build(build(awake: [lookaside_bytes: 0, lookaside_count: 0]).alambique_opts)
+    assert Alambique.Config.build(build(awake: [lookaside_bytes: nil, lookaside_count: nil]).alambique_opts)
+
+    for {bad, message} <- [
+          {[awake: [idle_close_after_ms: 0]], ~r/:idle_close_after_ms must be nil or a positive integer/},
+          {[idle_timeout_ms: 10_000, awake: [idle_close_after_ms: 10_000]],
+           ~r/:idle_close_after_ms \(10000\) must be less than :idle_timeout_ms/},
+          {[awake: [idle_cache_after_ms: 10_000, idle_close_after_ms: 10_000]],
+           ~r/:idle_close_after_ms \(10000\) must be greater than :idle_cache_after_ms/},
+          {[awake: [lookaside_bytes: nil]], ~r/must be set together/},
+          {[awake: [lookaside_bytes: 12, lookaside_count: 8]], ~r/multiple of 8/},
+          {[awake: [lookaside_bytes: 65_528, lookaside_count: 100]], ~r/must not exceed/},
+          {[awake: [cache_kib: 512, cell_cache_kib_max: 256]], ~r/:cache_kib must not exceed :cell_cache_kib_max/},
+          {[awake: [max_bytes: 262_144, cell_cache_kib_max: 512]], ~r/:cell_cache_kib_max must fit in :max_bytes/},
+          {[awake: [cell_idle_timeout_ms_min: 10_000, cell_idle_timeout_ms_max: 5_000]],
+           ~r/:cell_idle_timeout_ms_min must not exceed :cell_idle_timeout_ms_max/},
+          {[idle_timeout_ms: 5_000, awake: [cell_idle_timeout_ms_min: 10_000]],
+           ~r/:idle_timeout_ms must be within :awake :cell_idle_timeout_ms_min and _max/},
+          {[idle_timeout_ms: 60_000, awake: [cell_idle_timeout_ms_max: 30_000]],
+           ~r/:idle_timeout_ms must be within :awake :cell_idle_timeout_ms_min and _max/}
+        ] do
+      assert_raise ArgumentError, message, fn -> build(bad) end
+    end
+  end
+
+  test "cell_options, sql locking_mode, lazy_restore mode/page_sidecar, feed hand_over/reader_close and encryption are validated" do
+    alambique = [
+      cell_options: {__MODULE__, :sample_cell_options},
+      cell_options_timeout_ms: 500,
+      cell_options_invalid: :refuse,
+      sql: [locking_mode: :normal, orphan_frames: :replicate],
+      lazy_restore: [mode: :whole, page_sidecar: true, verify_bytes: 0],
+      feed: [
+        hand_over: :sender,
+        reader_close: :after_burst,
+        reader_cache_kib: 128,
+        cleanup: :idle,
+        cleanup_after_ms: 500,
+        cleanup_rows: 100,
+        hand_over_rows: 50
+      ],
+      encryption: [provider: {FakeKeyProvider, %{}}, allow_plaintext: false]
+    ]
+
+    config = build(alambique)
+    assert config.alambique_opts[:cell_options] == {__MODULE__, :sample_cell_options}
+    assert config.alambique_opts[:cell_options_timeout_ms] == 500
+    assert config.alambique_opts[:cell_options_invalid] == :refuse
+    assert config.alambique_opts[:sql] == [locking_mode: :normal, orphan_frames: :replicate]
+    assert config.alambique_opts[:lazy_restore] == [mode: :whole, page_sidecar: true, verify_bytes: 0]
+    assert config.alambique_opts[:feed][:hand_over] == :sender
+    assert config.alambique_opts[:feed][:reader_close] == :after_burst
+    assert config.alambique_opts[:encryption] == [provider: {FakeKeyProvider, %{}}, allow_plaintext: false]
+
+    built = Alambique.Config.build(config.alambique_opts)
+    assert built.cell_options == {__MODULE__, :sample_cell_options, []}
+    assert built.lazy_restore.mode == :whole
+    assert built.lazy_restore.page_sidecar == true
+    assert built.feed.reader_close == :after_burst
+    assert built.encryption.allow_plaintext == false
+
+    assert Alambique.Config.build(build(cell_options: {__MODULE__, :sample_cell_options, [:extra]}).alambique_opts)
+    assert Alambique.Config.build(build(feed: [hand_over: :native]).alambique_opts)
+    assert Alambique.Config.build(build(sql: [locking_mode: :exclusive], lazy_restore: false).alambique_opts)
+    assert Alambique.Config.build(build(encryption: false).alambique_opts)
+    assert Alambique.Config.build(build(encryption: nil).alambique_opts)
+
+    for bad <- [
+          [cell_options: :nope],
+          [cell_options: {__MODULE__, :missing_fn}],
+          [cell_options: {__MODULE__, :sample_cell_options, [:a, :b]}],
+          [cell_options_timeout_ms: 0],
+          [cell_options: {__MODULE__, :sample_cell_options}, cell_options_timeout_ms: 9_000],
+          [cell_options_invalid: :crash],
+          [sql: [locking_mode: :shared]],
+          [sql: [orphan_frames: :ignore]],
+          [sql: [locking_mode: :exclusive]],
+          [sql: [locking_mode: :exclusive], lazy_restore: false, feed: [hand_over: :sender]],
+          [sql: [locking_mode: :exclusive], lazy_restore: false, awake: [idle_close_after_ms: 1_000]],
+          [lazy_restore: [mode: :partial]],
+          [lazy_restore: [page_sidecar: "yes"]],
+          [lazy_restore: [verify_bytes: -1]],
+          [feed: [hand_over: :beam]],
+          [feed: [reader_close: :after_read]],
+          [feed: [hand_over: :native, reader_close: :after_read]],
+          [feed: [hand_over: :sender, reader_close: :never]],
+          [feed: [reader_cache_kib: 64]],
+          [feed: [cleanup: :never]],
+          [idle_timeout_ms: 1_000, feed: [cleanup_after_ms: 1_000]],
+          [encryption: true],
+          [encryption: []],
+          [encryption: [provider: {__MODULE__, %{}}]],
+          [encryption: [provider: {FakeKeyProvider, %{}}, allow_plaintext: "yes"]],
+          [encryption: [provider: {FakeKeyProvider, %{}}, extra: true]]
+        ] do
+      assert_raise ArgumentError, ~r/:alambique/, fn -> build(bad) end
+    end
+  end
 end

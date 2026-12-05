@@ -56,4 +56,18 @@ defmodule Atanor.HotCellsMoveTest do
       assert move_opts(node, :manual)[:release_deadline_ms] == ms
     end
   end
+
+  test "hot_cells pre_warm, pre_compact and pre_warm_timeout_ms are passed to the move" do
+    default_node = start(hot_cells: [enabled: true])
+    default_opts = move_opts(default_node, :manual)
+    assert default_opts[:pre_warm] == true
+    assert default_opts[:pre_compact] == true
+    refute Keyword.has_key?(default_opts, :pre_warm_timeout_ms)
+
+    custom_node = start(hot_cells: [enabled: true, pre_warm: false, pre_compact: false, pre_warm_timeout_ms: 2_000])
+    custom_opts = move_opts(custom_node, :manual)
+    assert custom_opts[:pre_warm] == false
+    assert custom_opts[:pre_compact] == false
+    assert custom_opts[:pre_warm_timeout_ms] == 2_000
+  end
 end
