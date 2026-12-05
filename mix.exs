@@ -62,8 +62,8 @@ defmodule Atanor.MixProject do
       # Ranch protocol listeners (design 7.3); optional like Phoenix.
       {:ranch, "~> 2.1", optional: true},
       # The dashboard (design 10.1); the runtime does not need them.
-      {:phoenix, "~> 1.8", optional: true},
-      {:phoenix_live_view, "~> 1.2", optional: true},
+      {:phoenix, "~> 1.8 and >= 1.8.17", optional: true},
+      {:phoenix_live_view, "~> 1.2 and >= 1.2.14", optional: true},
       {:phoenix_live_dashboard, "~> 0.9", optional: true},
       {:telemetry_metrics, "~> 1.2", optional: true},
       {:lazy_html, ">= 0.1.0", only: :test},
