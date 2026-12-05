@@ -33,7 +33,7 @@ defmodule Atanor.Test.WasmCase do
     test = self()
     id = {__MODULE__, make_ref()}
 
-    :telemetry.attach_many(id, events, &__MODULE__.forward/4, test)
+    :ok = :telemetry.attach_many(id, events, &__MODULE__.forward/4, test)
 
     ExUnit.Callbacks.on_exit(fn -> :telemetry.detach(id) end)
   end

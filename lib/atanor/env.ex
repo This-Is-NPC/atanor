@@ -171,6 +171,7 @@ defmodule Atanor.Env do
   `idempotent: true` when repeating the statement is harmless; Alambique then
   repeats it. WASM guests have no such option.
   """
+  @spec execute(t, Cell.address(), String.t(), list, keyword) :: {:ok, map} | not_granted | {:error, term}
   def execute(env, {ns, _} = address, sql, params \\ [], opts \\ []),
     do: with_writable_cell(env, ns, &Cell.execute(&1, address, sql, params, opts))
 
@@ -178,6 +179,8 @@ defmodule Atanor.Env do
   Runs a function in one transaction on a cell. See `Atanor.Cell.transaction/4`;
   the options and `{:error, :outcome_unknown}` are those of `execute/5`.
   """
+  @spec transaction(t, Cell.address(), (Alambique.Tx.t() -> term), keyword) ::
+          {:ok, term} | not_granted | {:error, term}
   def transaction(env, {ns, _} = address, fun, opts \\ []),
     do: with_writable_cell(env, ns, &Cell.transaction(&1, address, fun, opts))
 
@@ -388,11 +391,10 @@ defmodule Atanor.Env do
   @spec cron(t, Cell.address(), map) ::
           {:ok, String.t()} | {:ok, {:duplicate, String.t()}} | not_granted | {:error, term}
   def cron(%__MODULE__{} = env, {ns, _} = cell, spec) do
-    with :ok <- jobs(env, ns), :ok <- writable(env) do
-      case Cell.transaction(env.instance, cell, fn tx -> Jobs.cron(tx, env, cell, spec) end, idempotent: true) do
-        {:ok, result} -> result
-        {:error, _} = error -> error
-      end
+    with :ok <- jobs(env, ns),
+         :ok <- writable(env),
+         {:ok, result} <- Cell.transaction(env.instance, cell, &Jobs.cron(&1, env, cell, spec), idempotent: true) do
+      result
     end
   end
 
@@ -521,19 +523,28 @@ defmodule Atanor.Env do
 
   defp hop(_env, _request, -1, _limits), do: {:error, :too_many_redirects}
 
-  defp hop(env, %Request{scheme: scheme, host: host} = request, redirects, limits) do
+  defp hop(env, %Request{host: host} = request, redirects, limits) do
     host = String.downcase(host)
 
-    with :ok <- if(scheme in ["http", "https"], do: :ok, else: {:error, {:unsupported_scheme, scheme}}),
-         :ok <- grant(Manifest.http_allowed?(manifest(env), scheme, host, request.port), {:http, host}),
-         :ok <- if(request.method in @methods, do: :ok, else: {:error, {:unsupported_method, request.method}}),
+    with :ok <- check_egress_request(env, request, host),
          {:ok, ip} <- Egress.resolve(host, Registry.config(env.instance).private_hosts, Egress.remaining(limits)),
          {:ok, response} <- Egress.send_request(request, ip, limits) do
-      case Egress.redirect(response, request) do
-        nil -> {:ok, response}
-        {:ok, next} -> hop(env, next, redirects - 1, limits)
-        {:error, _} = error -> error
-      end
+      follow_redirect(env, request, response, redirects, limits)
+    end
+  end
+
+  defp check_egress_request(env, %Request{scheme: scheme, port: port, method: method}, host) do
+    with :ok <- if(scheme in ["http", "https"], do: :ok, else: {:error, {:unsupported_scheme, scheme}}),
+         :ok <- grant(Manifest.http_allowed?(manifest(env), scheme, host, port), {:http, host}) do
+      if method in @methods, do: :ok, else: {:error, {:unsupported_method, method}}
+    end
+  end
+
+  defp follow_redirect(env, request, response, redirects, limits) do
+    case Egress.redirect(response, request) do
+      nil -> {:ok, response}
+      {:ok, next} -> hop(env, next, redirects - 1, limits)
+      {:error, _} = error -> error
     end
   end
 end

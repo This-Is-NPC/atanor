@@ -136,11 +136,12 @@ defmodule Atanor.Jobs.Schema do
   def record_undo!(tx, operation_id, job_id, before_at_ms) do
     {:ok, before_txid} = Tx.before(tx)
 
-    run!(
-      tx,
-      "INSERT INTO #{@undo_table} (operation_id, job_id, before_txid, before_at_ms) VALUES (?, ?, ?, ?)",
-      [operation_id, job_id, before_txid, before_at_ms]
-    )
+    _ =
+      run!(
+        tx,
+        "INSERT INTO #{@undo_table} (operation_id, job_id, before_txid, before_at_ms) VALUES (?, ?, ?, ?)",
+        [operation_id, job_id, before_txid, before_at_ms]
+      )
 
     :ok
   end
@@ -160,11 +161,11 @@ defmodule Atanor.Jobs.Schema do
              @alarms_table,
              @jobs_table
            ]) do
-        {:ok, %{rows: rows}} -> MapSet.new(rows, fn [name] -> name end)
-        {:error, _} -> MapSet.new()
+        {:ok, %{rows: rows}} -> Enum.map(rows, fn [name] -> name end)
+        {:error, _} -> []
       end
 
-    for {table, sql} <- [{@alarms_table, @alarms}, {@jobs_table, @jobs}], not MapSet.member?(names, table), do: sql
+    for {table, sql} <- [{@alarms_table, @alarms}, {@jobs_table, @jobs}], table not in names, do: sql
   end
 
   defp missing_feature(tx, feature) do

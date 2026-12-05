@@ -45,6 +45,7 @@ defmodule Atanor.HotCells do
 
   @type address :: Cell.address()
 
+  @spec child_spec(Atanor.Config.t()) :: Supervisor.child_spec()
   def child_spec(config) do
     %{id: __MODULE__, start: {GenServer, :start_link, [__MODULE__, config, [name: server(config.name)]]}}
   end
@@ -57,7 +58,7 @@ defmodule Atanor.HotCells do
   # Called by `Atanor.Cell` for each call on a cell. A node that does not run the loop has no table.
   @spec count(atom, String.t(), :read | :write) :: :ok
   def count(instance, id, kind) do
-    :ets.update_counter(server(instance), id, {if(kind == :read, do: 2, else: 3), 1}, {id, 0, 0})
+    _ = :ets.update_counter(server(instance), id, {if(kind == :read, do: 2, else: 3), 1}, {id, 0, 0})
     :ok
   rescue
     ArgumentError -> :ok
@@ -121,8 +122,8 @@ defmodule Atanor.HotCells do
   @impl true
   def init(config) do
     cfg = config.hot_cells
-    :ets.new(server(config.name), [:named_table, :public, :set, write_concurrency: true])
-    :ets.new(gate(config.name), [:named_table, :public, :set, read_concurrency: true])
+    _ = :ets.new(server(config.name), [:named_table, :public, :set, write_concurrency: true])
+    _ = :ets.new(gate(config.name), [:named_table, :public, :set, read_concurrency: true])
     :ok = :pg.join(@scope, group(config.prefix), self())
     if cfg.enabled, do: Cpu.enable()
     send(self(), :tick)
@@ -204,7 +205,8 @@ defmodule Atanor.HotCells do
     {:noreply, %{state | recent: Enum.take([record | state.recent], @recent)}}
   end
 
-  # A failure of the loop is logged and the next tick tries again: the loop is an optimization and must not stop the node.
+  # A failure of the loop is logged and the next tick tries again: the loop is an optimization
+  # and must not stop the node.
   defp tick(state) do
     state |> sample() |> prune() |> announce() |> decide()
   rescue
@@ -218,61 +220,57 @@ defmodule Atanor.HotCells do
     now = now()
     elapsed = max(now - state.at, 1)
     cpu_sample = Cpu.sample(state.cfg.os_cpu)
-    %{cpu: cpu} = usage = Cpu.utilization(state.cpu_sample, cpu_sample, state.schedulers)
+    usage = Cpu.utilization(state.cpu_sample, cpu_sample, state.schedulers)
     counts = drain(server(state.name))
     peer_reads = peer_reads(state, now)
-    ids = Enum.uniq(Map.keys(counts) ++ Map.keys(state.cells) ++ Map.keys(state.replicas) ++ Map.keys(peer_reads))
-
-    # `pending` counts the callers a cell accepted and has not answered, so writes in the commit pipeline count too.
-    samples =
-      for id <- ids,
-          {:ok, %{pending: queue}} <- [Alambique.load(Registry.config(state.name).alambique, id)],
-          into: %{} do
-        {reads, writes} = Map.get(counts, id, {0, 0})
-        {id, %{reads: reads * 1000 / elapsed, writes: writes * 1000 / elapsed, queue: queue}}
-      end
-
+    samples = sample_cells(state, counts, peer_reads, elapsed)
     state = replicas(state, samples, peer_reads, now)
-
-    cells =
-      for {id, sample} <- samples, tracked = track(Map.get(state.cells, id), sample, now, state.cfg), into: %{} do
-        {id, tracked}
-      end
-
-    cells =
-      cells |> Enum.sort_by(fn {_, c} -> -Policy.score(c.sample) end) |> Enum.take(state.cfg.max_tracked) |> Map.new()
-
-    pressured = Policy.pressured?(state.pressured, cpu, state.cfg)
+    cells = track_hot_cells(state, samples, now)
+    pressured = Policy.pressured?(state.pressured, usage.cpu, state.cfg)
     totals = Enum.reduce(samples, {0.0, 0.0}, fn {_, s}, {r, w} -> {r + s.reads, w + s.writes} end)
-
-    :telemetry.execute(
-      [:atanor, :hot_cell, :sample],
-      %{
-        cpu: cpu,
-        scheduler: usage.scheduler,
-        os: usage.os,
-        reads: elem(totals, 0),
-        writes: elem(totals, 1),
-        hot: map_size(cells)
-      },
-      %{
-        instance: state.name,
-        node: node(),
-        pressured: pressured
-      }
-    )
+    emit_sample(state.name, usage, totals, map_size(cells), pressured)
 
     %{
       state
       | at: now,
         cpu_sample: cpu_sample,
-        cpu: cpu,
+        cpu: usage.cpu,
         pressured: pressured,
         remote: remote_reads(state, counts, samples, elapsed),
         cells: cells,
         reads: elem(totals, 0),
         writes: elem(totals, 1)
     }
+  end
+
+  defp sample_cells(state, counts, peer_reads, elapsed) do
+    ids = Enum.uniq(Map.keys(counts) ++ Map.keys(state.cells) ++ Map.keys(state.replicas) ++ Map.keys(peer_reads))
+    alambique = Registry.config(state.name).alambique
+
+    # `pending` counts the callers a cell accepted and has not answered, so writes in the commit pipeline count too.
+    for id <- ids,
+        {:ok, %{pending: queue}} <- [Alambique.load(alambique, id)],
+        into: %{} do
+      {reads, writes} = Map.get(counts, id, {0, 0})
+      {id, %{reads: reads * 1000 / elapsed, writes: writes * 1000 / elapsed, queue: queue}}
+    end
+  end
+
+  defp track_hot_cells(state, samples, now) do
+    for {id, sample} <- samples, tracked = track(Map.get(state.cells, id), sample, now, state.cfg), into: %{} do
+      {id, tracked}
+    end
+    |> Enum.sort_by(fn {_, c} -> -Policy.score(c.sample) end)
+    |> Enum.take(state.cfg.max_tracked)
+    |> Map.new()
+  end
+
+  defp emit_sample(instance, usage, {reads, writes}, hot, pressured) do
+    :telemetry.execute(
+      [:atanor, :hot_cell, :sample],
+      %{cpu: usage.cpu, scheduler: usage.scheduler, os: usage.os, reads: reads, writes: writes, hot: hot},
+      %{instance: instance, node: node(), pressured: pressured}
+    )
   end
 
   # The reads per second of the cells that this node counted and does not serve, hottest first, for their owners.
@@ -308,7 +306,7 @@ defmodule Atanor.HotCells do
         {id, {entry && if(action, do: %{entry | pending: true}, else: entry), action, reads}}
       end
 
-    for {id, {_, action, reads}} <- entries, action, do: set_replicas(state, id, action, reads)
+    for {id, {_, action, reads}} <- entries, action, do: _ = set_replicas(state, id, action, reads)
     %{state | replicas: for({id, {entry, _, _}} <- entries, entry, into: %{}, do: {id, entry})}
   end
 
@@ -374,36 +372,44 @@ defmodule Atanor.HotCells do
   defp do_decide(state) do
     now = now()
     cfg = state.cfg
-    peers = receivers(state, now)
-    self = %{node: node(), cpu: state.cpu, tags: cfg.tags, pressured: state.pressured}
+
+    env = %{
+      now: now,
+      self: %{node: node(), cpu: state.cpu, tags: cfg.tags, pressured: state.pressured},
+      peers: receivers(state, now)
+    }
 
     state.cells
     |> Enum.filter(fn {_, c} -> now - c.since >= cfg.sustain_ms end)
     |> Enum.sort_by(fn {_, c} -> -Policy.score(c.sample) end)
-    |> Enum.reduce_while(state, fn {id, cell}, state ->
-      {:ok, {namespace, _} = address} = Cell.parse(id)
+    |> Enum.reduce_while(state, &decide_cell(&1, &2, env, cfg))
+  end
 
-      ctx = %{
-        namespace: namespace,
-        self: self,
-        peers: peers,
-        since_move_ms: state.moved[id] && now - state.moved[id],
-        moving: map_size(state.moving),
-        cooling: for({n, until} <- state.cooling, into: %{}, do: {n, until - now})
-      }
+  defp decide_cell({id, cell}, state, %{now: now, self: self, peers: peers}, cfg) do
+    {:ok, {namespace, _} = address} = Cell.parse(id)
 
-      case Policy.decide(ctx, cfg) do
-        {:move, target, reason} ->
-          decision(state, address, cell, :move, reason, target)
-          state = begin(state, id, target, reason)
-          start_move(state, address, id, target, reason)
-          {:halt, state}
+    ctx = %{
+      namespace: namespace,
+      self: self,
+      peers: peers,
+      since_move_ms: state.moved[id] && now - state.moved[id],
+      moving: map_size(state.moving),
+      cooling: for({n, until} <- state.cooling, into: %{}, do: {n, until - now})
+    }
 
-        {:stay, reason} ->
-          if cell.reason != reason, do: decision(state, address, cell, :stay, reason, nil)
-          {:cont, put_in(state.cells[id].reason, reason)}
-      end
-    end)
+    apply_decision(Policy.decide(ctx, cfg), state, address, id, cell)
+  end
+
+  defp apply_decision({:move, target, reason}, state, address, id, cell) do
+    decision(state, address, cell, :move, reason, target)
+    state = begin(state, id, target, reason)
+    _ = start_move(state, address, id, target, reason)
+    {:halt, state}
+  end
+
+  defp apply_decision({:stay, reason}, state, address, id, cell) do
+    if cell.reason != reason, do: decision(state, address, cell, :stay, reason, nil)
+    {:cont, put_in(state.cells[id].reason, reason)}
   end
 
   # Nodes that can receive a cell: heard from lately, and neither down, leaving nor cut off from this node.

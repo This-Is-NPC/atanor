@@ -34,7 +34,7 @@ defmodule Atanor.Config.Sweeps do
   defp check_guards!(guards) do
     case Sweeps.check_options(guards) do
       :ok -> :ok
-      {:error, message} -> Validate.check!(false, ":sweeps #{message}")
+      {:error, message} -> raise ArgumentError, ":sweeps #{message}"
     end
   end
 end

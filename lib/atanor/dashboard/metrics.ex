@@ -8,6 +8,7 @@ if Code.ensure_loaded?(Phoenix.LiveDashboard) do
 
     @ms {:native, :millisecond}
 
+    @spec metrics() :: [Telemetry.Metrics.t()]
     def metrics do
       requests() ++ cluster() ++ wasm() ++ connections() ++ alarms() ++ jobs() ++ cells() ++ feed() ++ native()
     end

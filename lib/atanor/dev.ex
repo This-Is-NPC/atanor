@@ -25,7 +25,9 @@ defmodule Atanor.Dev do
     {bucket, opts} = Keyword.pop(opts, :bucket)
     name = Keyword.get(opts, :name, Atanor)
 
-    with {:ok, sup} <- Supervisor.start_link([{Atanor, [store: store(store, bucket)] ++ opts}], strategy: :one_for_one) do
+    children = [{Atanor, [store: store(store, bucket)] ++ opts}]
+
+    with {:ok, sup} <- Supervisor.start_link(children, strategy: :one_for_one) do
       case deploy_all(name, workers) do
         :ok ->
           {:ok, sup}
@@ -50,10 +52,17 @@ defmodule Atanor.Dev do
          {:ok, _head} <- Deployments.activate(instance, worker, id),
          :ok <- Deployments.sync(instance) do
       case Deployments.status(instance) do
-        %{^worker => %{error: nil}} -> Registry.deployment(instance, worker)
+        %{^worker => %{error: nil}} -> fetch_deployment(instance, worker)
         %{^worker => %{error: error}} -> {:error, error}
         _ -> {:error, :not_applied}
       end
+    end
+  end
+
+  defp fetch_deployment(instance, worker) do
+    case Registry.deployment(instance, worker) do
+      {:ok, _} = ok -> ok
+      :error -> {:error, :not_applied}
     end
   end
 

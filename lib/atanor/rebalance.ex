@@ -38,6 +38,7 @@ defmodule Atanor.Rebalance do
   @page 1_000
   @event [:alambique, :membership, :changed]
 
+  @spec child_spec(map) :: Supervisor.child_spec()
   def child_spec(config) do
     %{id: __MODULE__, start: {GenServer, :start_link, [__MODULE__, config, [name: server(config.name)]]}}
   end
@@ -61,7 +62,7 @@ defmodule Atanor.Rebalance do
 
     # Alambique does not emit the first view of the members, so they are read once, after the subscription
     # (a change in between only repeats the event).
-    :telemetry.detach(handler(config.name))
+    _ = :telemetry.detach(handler(config.name))
     :ok = :telemetry.attach(handler(config.name), @event, &__MODULE__.forward/4, {self(), config.alambique})
     send(self(), :tick)
 
@@ -104,6 +105,7 @@ defmodule Atanor.Rebalance do
   def terminate(_reason, state), do: :telemetry.detach(handler(state.name))
 
   @doc false
+  @spec forward([atom], map, map, term) :: term
   def forward(_event, _measurements, %{instance: instance, members: members}, {pid, instance}),
     do: send(pid, {:members, members})
 
@@ -217,7 +219,7 @@ defmodule Atanor.Rebalance do
 
     case Plan.next(state.plan, &check(state, pinned, &1)) do
       {{:move, id, target}, plan} ->
-        start_move(state, id, target)
+        _ = start_move(state, id, target)
         %{state | plan: plan, in_flight: id}
 
       {:none, plan} ->

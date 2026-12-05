@@ -16,6 +16,7 @@ defmodule Atanor.HibernateLog do
   end
 
   @doc false
+  @spec handle([atom], map, map, atom) :: :ok | nil
   def handle(_event, measurements, %{compaction: outcome} = meta, name) do
     tail = Map.get(measurements, :tail, 0)
     if name, do: Atanor.Admission.hibernation(name, outcome, tail)

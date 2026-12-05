@@ -23,14 +23,15 @@ defmodule Atanor.Migrations do
   @spec for_cell(String.t(), atom) :: [{pos_integer, (Tx.t() -> :ok)}]
   def for_cell(id, name) do
     case Cell.parse(id) do
-      {:ok, {ns, _key}} ->
-        case Registry.namespace(name, ns) do
-          {:ok, migrations} -> for {version, statements} <- migrations, do: {version, &run(&1, statements)}
-          :error -> raise "namespace #{ns} is not granted by any deployment on #{node()}"
-        end
+      {:ok, {ns, _key}} -> namespace_migrations(name, ns)
+      {:error, _} -> []
+    end
+  end
 
-      {:error, _} ->
-        []
+  defp namespace_migrations(name, ns) do
+    case Registry.namespace(name, ns) do
+      {:ok, migrations} -> for {version, statements} <- migrations, do: {version, &run(&1, statements)}
+      :error -> raise "namespace #{ns} is not granted by any deployment on #{node()}"
     end
   end
 

@@ -20,8 +20,8 @@ defmodule Atanor.CLI do
   """
 
   alias Atanor.CLI.{Client, Config}
-  alias Atanor.Deployments.Service
   alias Atanor.{Daemon, Manifest, Package, Store}
+  alias Atanor.Deployments.Service
 
   @version Mix.Project.config()[:version]
   @default_profile "default"
@@ -186,15 +186,19 @@ defmodule Atanor.CLI do
   ]
 
   @doc "The commands, for help and for the reference (docs/cli.md)."
+  @spec commands() :: [map]
   def commands, do: @commands
 
   @doc "The options every command accepts."
+  @spec global_options() :: [map]
   def global_options, do: @global
 
   @doc "The environment variables the command reads, with what they do."
+  @spec env_vars() :: [{String.t(), String.t()}]
   def env_vars, do: @env_vars
 
   @doc "Escript entry point."
+  @spec main([String.t()]) :: no_return()
   def main(argv) do
     ctx = %{
       env: System.get_env(),
@@ -214,7 +218,7 @@ defmodule Atanor.CLI do
   as it is, without a prompt. When the echo cannot be turned off it reads
   nothing and returns `{:error, :echo}`.
   """
-  @spec read_line(String.t()) :: String.t() | :eof | {:error, term}
+  @spec read_line(String.t()) :: String.t() | charlist() | :eof | {:error, term}
   def read_line(prompt) do
     if :prim_tty.isatty(:stdin) == true, do: read_hidden(prompt), else: IO.gets("")
   end
@@ -227,7 +231,7 @@ defmodule Atanor.CLI do
         try do
           IO.gets("")
         after
-          restore.()
+          _ = restore.()
           IO.write(:stderr, "\n")
         end
 
@@ -241,11 +245,11 @@ defmodule Atanor.CLI do
   defp hide_echo do
     case :shell.start_interactive({:noshell, :raw}) do
       :ok ->
-        :io.setopts(:standard_io, echo: false)
+        _ = :io.setopts(:standard_io, echo: false)
 
         {:ok,
          fn ->
-           :io.setopts(:standard_io, echo: true)
+           _ = :io.setopts(:standard_io, echo: true)
            :shell.start_interactive({:noshell, :cooked})
          end}
 
@@ -410,13 +414,25 @@ defmodule Atanor.CLI do
     name = profile(opts, env)
 
     with {:ok, stored} <- stored_profile(env, name),
-         {:ok, url} <- present(opts[:url] || blank(env["ATANOR_URL"]) || stored["url"], name),
+         {:ok, url, token} <- connection_credentials(opts, env, stored, name),
+         {:ok, connect, timeout} <- connection_timeouts(opts, env, kind) do
+      {:ok, %{url: url, token: token, timeout_ms: timeout, connect_timeout_ms: connect}}
+    end
+  end
+
+  defp connection_credentials(opts, env, stored, name) do
+    with {:ok, url} <- present(opts[:url] || blank(env["ATANOR_URL"]) || stored["url"], name),
          {:ok, token} <- present(blank(env["ATANOR_TOKEN"]) || stored["token"], name),
          :ok <- token_for_url(env, stored, url),
-         {:ok, url} <- check_url(url),
-         {:ok, connect} <- seconds(env, "ATANOR_CONNECT_TIMEOUT", @defaults.connect_timeout),
+         {:ok, url} <- check_url(url) do
+      {:ok, url, token}
+    end
+  end
+
+  defp connection_timeouts(opts, env, kind) do
+    with {:ok, connect} <- seconds(env, "ATANOR_CONNECT_TIMEOUT", @defaults.connect_timeout),
          {:ok, timeout} <- request_timeout(opts, env, kind) do
-      {:ok, %{url: url, token: token, timeout_ms: timeout, connect_timeout_ms: connect}}
+      {:ok, connect, timeout}
     end
   end
 
@@ -484,22 +500,31 @@ defmodule Atanor.CLI do
     env = ctx.env
     name = profile(opts, env)
 
-    with {:ok, url} <- present_url(opts[:url] || blank(env["ATANOR_URL"])),
-         {:ok, url} <- check_url(url),
-         :ok <- login_transport(url, opts),
+    with {:ok, url} <- login_url(opts, env),
          {:ok, token} <- login_token(env, ctx),
-         {:ok, connect} <- seconds(env, "ATANOR_CONNECT_TIMEOUT", @defaults.connect_timeout),
-         {:ok, timeout} <- request_timeout(opts, env, :request),
+         {:ok, connect, timeout} <- connection_timeouts(opts, env, :request),
          {:ok, path} <- Config.path(env),
          conn = %{url: url, token: token, timeout_ms: timeout, connect_timeout_ms: connect},
          {:ok, _} <- Client.request(conn, :get, "/heads"),
          :ok <- Config.put(path, name, url, token) do
-      lines = ["logged in to #{url} (profile #{name}); the token is stored in #{path}"]
-
-      if plain_remote?(url),
-        do: {:ok, lines, ["#{url} is not https: the token crosses the network in clear"]},
-        else: {:ok, lines}
+      login_reply(url, name, path)
     end
+  end
+
+  defp login_url(opts, env) do
+    with {:ok, url} <- present_url(opts[:url] || blank(env["ATANOR_URL"])),
+         {:ok, url} <- check_url(url),
+         :ok <- login_transport(url, opts) do
+      {:ok, url}
+    end
+  end
+
+  defp login_reply(url, name, path) do
+    lines = ["logged in to #{url} (profile #{name}); the token is stored in #{path}"]
+
+    if plain_remote?(url),
+      do: {:ok, lines, ["#{url} is not https: the token crosses the network in clear"]},
+      else: {:ok, lines}
   end
 
   # The token is sent by the check, so plain http to a remote host is refused before it.
@@ -528,6 +553,7 @@ defmodule Atanor.CLI do
   end
 
   @doc false
+  @spec plain_remote?(String.t()) :: boolean
   def plain_remote?(url) do
     uri = URI.parse(url)
     uri.scheme == "http" and uri.host not in ["localhost", "127.0.0.1", "::1", "[::1]"]
@@ -573,17 +599,24 @@ defmodule Atanor.CLI do
   defp deploy_to_bucket(bucket, opts, args, ctx) do
     open_store = ctx[:open_store] || (&open_store/2)
 
+    with {:ok, package} <- build_wasm_package(opts, args, ctx),
+         {:ok, store, children} <- open_store.(bucket, ctx.env) do
+      with_children(children, fn -> run_bucket_deploy(store, package, opts[:activate] == true, bucket) end)
+    end
+  end
+
+  defp build_wasm_package(opts, args, ctx) do
     with {:ok, _dir, manifest_path} <- project(opts, args, ctx),
          {:ok, map} <- Manifest.read_file(manifest_path),
-         :ok <- wasm_only(map),
-         {:ok, package} <- build(map, Path.dirname(manifest_path), []),
-         {:ok, store, children} <- open_store.(bucket, ctx.env) do
-      with_children(children, fn ->
-        case Service.deploy(store, package, opts[:activate] == true, %{"type" => "bucket"}) do
-          {:ok, package, head} -> {:ok, bucket_lines(package, head, bucket)}
-          {:error, {stage, reason}} -> {:error, bucket_error(stage, reason, package, bucket)}
-        end
-      end)
+         :ok <- wasm_only(map) do
+      build(map, Path.dirname(manifest_path), [])
+    end
+  end
+
+  defp run_bucket_deploy(store, package, activate?, bucket) do
+    case Service.deploy(store, package, activate?, %{"type" => "bucket"}) do
+      {:ok, package, head} -> {:ok, bucket_lines(package, head, bucket)}
+      {:error, {stage, reason}} -> {:error, bucket_error(stage, reason, package, bucket)}
     end
   end
 
@@ -782,16 +815,16 @@ defmodule Atanor.CLI do
     query = Enum.reject([limit: opts[:limit], after: opts[:after]], &is_nil(elem(&1, 1)))
 
     with {:ok, body} <- Client.request(conn, :get, "/tokens", query: query) do
-      rows =
-        for t <- body["tokens"] do
-          state = if t["revoked_at"], do: "revoked", else: "active"
-
-          "#{t["id"]}  #{String.pad_trailing(state, 7)}  #{t["name"]}  #{Enum.join(t["scopes"], ",")}  expires #{t["expires_at"] || "never"}"
-        end
-
+      rows = Enum.map(body["tokens"], &format_token_row/1)
       next = if body["next"], do: ["more: atanor token list --after #{body["next"]}"], else: []
       {:ok, if(rows == [], do: ["no tokens"], else: rows ++ next)}
     end
+  end
+
+  defp format_token_row(t) do
+    state = if t["revoked_at"], do: "revoked", else: "active"
+
+    "#{t["id"]}  #{String.pad_trailing(state, 7)}  #{t["name"]}  #{Enum.join(t["scopes"], ",")}  expires #{t["expires_at"] || "never"}"
   end
 
   defp token_revoke(conn, id) do

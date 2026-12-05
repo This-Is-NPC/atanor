@@ -25,12 +25,18 @@ defmodule Atanor.Deployments.Service do
   def deploy(store, %Package{} = package, activate?, uploaded_by) do
     with {:ok, id} <- stage(Deployments.publish(store, package), :publish),
          :ok <- stage(Versions.record(store, package, uploaded_by), :publish) do
-      if activate? do
-        with {:ok, head} <- stage(Deployments.activate(store, package.manifest.name, id), :activate),
-             do: {:ok, package, head}
-      else
-        {:ok, package, nil}
-      end
+      maybe_activate(store, package, id, activate?)
+    else
+      {:error, _} = error -> error
+    end
+  end
+
+  defp maybe_activate(_store, package, _id, false), do: {:ok, package, nil}
+
+  defp maybe_activate(store, package, id, true) do
+    case stage(Deployments.activate(store, package.manifest.name, id), :activate) do
+      {:ok, head} -> {:ok, package, head}
+      {:error, _} = error -> error
     end
   end
 

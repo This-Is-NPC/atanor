@@ -35,10 +35,12 @@ defmodule Atanor.Auth do
   @allowed [:host, :path, :issuer, :audience, :scopes, :types, :algorithms, :leeway_s, :realm]
 
   @doc "The request header that carries the verified claims."
+  @spec claims_header() :: String.t()
   def claims_header, do: @claims_header
 
   @doc false
   # The rules of the `:auth` option, by manifest route `{host, path}`.
+  @spec rules!(term, map) :: map
   def rules!(nil, _oidc), do: %{}
 
   def rules!(entries, oidc) when is_list(entries) do
@@ -52,56 +54,93 @@ defmodule Atanor.Auth do
   def rules!(_entries, _oidc), do: raise(ArgumentError, ":auth must be a list of keyword lists")
 
   defp rule!(entry, oidc) do
-    unless Keyword.keyword?(entry), do: raise(ArgumentError, ":auth entries must be keyword lists")
-
-    case Keyword.keys(entry) -- @allowed do
-      [] -> :ok
-      unknown -> raise ArgumentError, ":auth: unknown keys #{inspect(unknown)}"
-    end
-
-    host = entry[:host]
-    unless Atanor.Manifest.host_pattern?(host), do: raise(ArgumentError, ":auth :host must be a host pattern")
-    path = Keyword.get(entry, :path, "/")
-    unless is_binary(path) and String.starts_with?(path, "/"), do: raise(ArgumentError, ":auth :path must start with /")
-    # As in a manifest route, a trailing slash is not part of the prefix.
-    path = if String.trim_trailing(path, "/") == "", do: "/", else: String.trim_trailing(path, "/")
-
+    check_entry_keys!(entry)
+    {host, path} = parse_route!(entry)
     issuer = entry[:issuer]
     check_issuer!(issuer, oidc)
-    audience = entry[:audience] |> List.wrap()
-    strings!(audience != [] and audience, ":auth :audience must be a string or a non-empty list of strings")
-    scopes = Keyword.get(entry, :scopes, [])
-    strings!(scopes, ":auth :scopes must be a list of strings")
-    algorithms = Keyword.get(entry, :algorithms, ["RS256"])
-    strings!(algorithms != [] and algorithms, ":auth :algorithms must be a non-empty list of strings")
-
-    unless algorithms -- Token.algorithms() == [],
-      do: raise(ArgumentError, ":auth :algorithms must be among #{inspect(Token.algorithms())}")
-
-    types = Keyword.get(entry, :types)
-    unless is_nil(types), do: strings!(types, ":auth :types must be a list of strings")
-    leeway = Keyword.get(entry, :leeway_s, 60)
-
-    unless is_integer(leeway) and leeway >= 0,
-      do: raise(ArgumentError, ":auth :leeway_s must be a non-negative integer")
-
-    realm = entry[:realm]
-
-    unless is_nil(realm) or (is_binary(realm) and realm =~ ~r/\A[\x20\x21\x23-\x5B\x5D-\x7E]*\z/),
-      do: raise(ArgumentError, ":auth :realm must be a printable string without quotes or backslashes")
 
     {{host, path},
      %{
        host: host,
        path: path,
        issuer: issuer,
-       audience: audience,
-       scopes: scopes,
-       types: types && Enum.map(types, &Token.normalize_type/1),
-       algorithms: algorithms,
-       leeway_s: leeway,
-       realm: realm
+       audience: parse_audience!(entry),
+       scopes: parse_scopes!(entry),
+       types: parse_types!(entry),
+       algorithms: parse_algorithms!(entry),
+       leeway_s: parse_leeway!(entry),
+       realm: parse_realm!(entry)
      }}
+  end
+
+  defp check_entry_keys!(entry) do
+    unless Keyword.keyword?(entry), do: raise(ArgumentError, ":auth entries must be keyword lists")
+
+    case Keyword.keys(entry) -- @allowed do
+      [] -> :ok
+      unknown -> raise ArgumentError, ":auth: unknown keys #{inspect(unknown)}"
+    end
+  end
+
+  defp parse_route!(entry) do
+    host = entry[:host]
+    unless Atanor.Manifest.host_pattern?(host), do: raise(ArgumentError, ":auth :host must be a host pattern")
+    path = Keyword.get(entry, :path, "/")
+    unless is_binary(path) and String.starts_with?(path, "/"), do: raise(ArgumentError, ":auth :path must start with /")
+    # As in a manifest route, a trailing slash is not part of the prefix.
+    path = if String.trim_trailing(path, "/") == "", do: "/", else: String.trim_trailing(path, "/")
+    {host, path}
+  end
+
+  defp parse_audience!(entry) do
+    audience = List.wrap(entry[:audience])
+    strings!(audience != [] and audience, ":auth :audience must be a string or a non-empty list of strings")
+    audience
+  end
+
+  defp parse_scopes!(entry) do
+    scopes = Keyword.get(entry, :scopes, [])
+    strings!(scopes, ":auth :scopes must be a list of strings")
+    scopes
+  end
+
+  defp parse_algorithms!(entry) do
+    algorithms = Keyword.get(entry, :algorithms, ["RS256"])
+    strings!(algorithms != [] and algorithms, ":auth :algorithms must be a non-empty list of strings")
+
+    unless algorithms -- Token.algorithms() == [],
+      do: raise(ArgumentError, ":auth :algorithms must be among #{inspect(Token.algorithms())}")
+
+    algorithms
+  end
+
+  defp parse_types!(entry) do
+    case Keyword.get(entry, :types) do
+      nil ->
+        nil
+
+      types ->
+        strings!(types, ":auth :types must be a list of strings")
+        Enum.map(types, &Token.normalize_type/1)
+    end
+  end
+
+  defp parse_leeway!(entry) do
+    leeway = Keyword.get(entry, :leeway_s, 60)
+
+    unless is_integer(leeway) and leeway >= 0,
+      do: raise(ArgumentError, ":auth :leeway_s must be a non-negative integer")
+
+    leeway
+  end
+
+  defp parse_realm!(entry) do
+    realm = entry[:realm]
+
+    unless is_nil(realm) or (is_binary(realm) and realm =~ ~r/\A[\x20\x21\x23-\x5B\x5D-\x7E]*\z/),
+      do: raise(ArgumentError, ":auth :realm must be a printable string without quotes or backslashes")
+
+    realm
   end
 
   defp check_issuer!(issuer, oidc) do
@@ -153,9 +192,8 @@ defmodule Atanor.Auth do
   defp authenticate(name, rule, headers, now) do
     with {:ok, token} <- bearer(headers, rule),
          {:ok, header} <- token |> Token.header(rule) |> invalid(rule),
-         {:ok, keys} <- name |> Keys.fetch(rule.issuer, header["kid"]) |> available(),
-         {:ok, claims} <- token |> Token.verify(rule, keys, now) |> invalid(rule) do
-      {:ok, claims}
+         {:ok, keys} <- name |> Keys.fetch(rule.issuer, header["kid"]) |> available() do
+      token |> Token.verify(rule, keys, now) |> invalid(rule)
     end
   end
 
@@ -220,9 +258,11 @@ defmodule Atanor.Auth do
   def strip_claims(headers), do: Enum.reject(headers, fn {name, _} -> String.downcase(name) == @claims_header end)
 
   @doc "Encodes verified claims for the `x-atanor-claims` header."
+  @spec encode_claims(map) :: String.t()
   def encode_claims(claims), do: claims |> Jason.encode!() |> Base.url_encode64(padding: false)
 
   @doc "Decodes the `x-atanor-claims` header value."
+  @spec decode_claims(String.t()) :: {:ok, map} | :error
   def decode_claims(value) do
     with {:ok, json} <- Base.url_decode64(value, padding: false),
          {:ok, %{} = claims} <- Jason.decode(json) do

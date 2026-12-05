@@ -33,19 +33,21 @@ defmodule Atanor.Workers do
       Breadcrumb.wrap(
         instance,
         %{kind: "deployment", worker: package.manifest.name, package: package.id},
-        fn ->
-          with :ok <- Deployments.claim_namespaces(instance, package.manifest),
-               {:ok, deployment} <- build(instance, package),
-               :ok <- TCP.open(instance, for({:tcp, listener, _protocol} <- package.manifest.routes, do: listener)),
-               {:ok, changed} <- Registry.put(instance, deployment) do
-            Migrations.migrate_awake(instance, changed)
-            {:ok, deployment}
-          end
-        end
+        fn -> do_activate(instance, package) end
       )
 
     TCP.sync(instance)
     result
+  end
+
+  defp do_activate(instance, package) do
+    with :ok <- Deployments.claim_namespaces(instance, package.manifest),
+         {:ok, deployment} <- build(instance, package),
+         :ok <- TCP.open(instance, for({:tcp, listener, _protocol} <- package.manifest.routes, do: listener)),
+         {:ok, changed} <- Registry.put(instance, deployment) do
+      Migrations.migrate_awake(instance, changed)
+      {:ok, deployment}
+    end
   end
 
   @doc """
@@ -112,23 +114,16 @@ defmodule Atanor.Workers do
 
   # What the manifest promises must exist in the module.
   defp callbacks(module, manifest) do
-    cond do
-      Enum.any?(manifest.routes, &match?({:tcp, _, :thousand_island}, &1)) and
-          not function_exported?(module, :handle_tcp, 3) ->
-        {:error, {:missing_callback, module, {:handle_tcp, 3}}}
+    required = [
+      {Enum.any?(manifest.routes, &match?({:tcp, _, :thousand_island}, &1)), {:handle_tcp, 3}},
+      {Enum.any?(manifest.routes, &match?({:tcp, _, :ranch}, &1)), {:ranch_protocol, 1}},
+      {manifest.alarms, {:handle_alarm, 3}},
+      {manifest.jobs, {:handle_job, 2}}
+    ]
 
-      Enum.any?(manifest.routes, &match?({:tcp, _, :ranch}, &1)) and
-          not function_exported?(module, :ranch_protocol, 1) ->
-        {:error, {:missing_callback, module, {:ranch_protocol, 1}}}
-
-      manifest.alarms and not function_exported?(module, :handle_alarm, 3) ->
-        {:error, {:missing_callback, module, {:handle_alarm, 3}}}
-
-      manifest.jobs and not function_exported?(module, :handle_job, 2) ->
-        {:error, {:missing_callback, module, {:handle_job, 2}}}
-
-      true ->
-        :ok
+    case Enum.find(required, fn {needed?, {fun, arity}} -> needed? and not function_exported?(module, fun, arity) end) do
+      nil -> :ok
+      {_, missing} -> {:error, {:missing_callback, module, missing}}
     end
   end
 
@@ -163,6 +158,7 @@ defmodule Atanor.Workers do
   @doc false
   # `Exception.format/3` prints the arguments of the failing call (a request, a Plug.Conn with its headers,
   # TLS options). The stacktrace goes with arities, which also stops the blame of a FunctionClauseError.
+  @spec format_crash(atom, term, Exception.stacktrace()) :: String.t()
   def format_crash(kind, reason, stacktrace) do
     stacktrace = for {module, function, args, location} <- stacktrace, do: {module, function, arity(args), location}
     Exception.format(kind, reason, stacktrace)
@@ -172,6 +168,7 @@ defmodule Atanor.Workers do
   defp arity(arity), do: arity
 
   @doc false
+  @spec log(Deployment.t(), String.t(), String.t()) :: :ok
   def log(deployment, what, detail),
     do: Logger.error("worker #{Deployment.worker(deployment)} (deployment #{deployment.id}) #{what}: #{detail}")
 

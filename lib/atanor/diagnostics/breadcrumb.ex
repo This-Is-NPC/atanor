@@ -6,7 +6,7 @@ defmodule Atanor.Diagnostics.Breadcrumb do
 
   require Logger
 
-  alias Atanor.{Cell, Diagnostics, Release, Registry}
+  alias Atanor.{Cell, Diagnostics, Registry, Release}
 
   defstruct [:fd, :path, :instance]
 
@@ -22,10 +22,11 @@ defmodule Atanor.Diagnostics.Breadcrumb do
       path = Path.join(dir, "#{System.os_time(:microsecond)}-#{System.unique_integer([:positive])}")
       body = [<<0>>, Jason.encode!(normalize(meta, instance))]
 
-      with {:ok, fd} <- open_file(path, dir, body) do
-        Diagnostics.track(instance, self(), path)
-        %__MODULE__{fd: fd, path: path, instance: instance}
-      else
+      case open_file(path, dir, body) do
+        {:ok, fd} ->
+          Diagnostics.track(instance, self(), path)
+          %__MODULE__{fd: fd, path: path, instance: instance}
+
         {:error, reason} ->
           Logger.warning("atanor: could not create a crash breadcrumb #{path}: #{inspect(reason)}")
           nil
@@ -49,8 +50,8 @@ defmodule Atanor.Diagnostics.Breadcrumb do
 
   def close(%__MODULE__{fd: fd, path: path, instance: instance}) do
     pwrite(fd, <<0>>)
-    :file.close(fd)
-    File.rm(path)
+    _ = :file.close(fd)
+    _ = File.rm(path)
     Diagnostics.untrack(instance, path)
     :ok
   end
@@ -82,8 +83,8 @@ defmodule Atanor.Diagnostics.Breadcrumb do
             {:ok, fd}
 
           {:error, _} = error ->
-            :file.close(fd)
-            File.rm(path)
+            _ = :file.close(fd)
+            _ = File.rm(path)
             error
         end
 

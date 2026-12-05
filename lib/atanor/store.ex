@@ -27,18 +27,21 @@ defmodule Atanor.Store do
   end
 
   @doc "Writes an object."
+  @spec put(t, String.t(), iodata, term, map) :: {:ok, String.t()} | {:error, term}
   def put(store, key, body, condition \\ :none, meta \\ %{}) do
     {mod, config, prefix} = handle(store)
     call(mod, :put, [config, prefix <> key, body, condition, meta])
   end
 
   @doc "Reads an object."
+  @spec get(t, String.t()) :: {:ok, binary, String.t(), map} | {:error, term}
   def get(store, key) do
     {mod, config, prefix} = handle(store)
     call(mod, :get, [config, prefix <> key])
   end
 
   @doc "Reads an object's etag and metadata."
+  @spec head(t, String.t()) :: {:ok, String.t(), map} | {:error, term}
   def head(store, key) do
     {mod, config, prefix} = handle(store)
     call(mod, :head, [config, prefix <> key])
@@ -49,6 +52,7 @@ defmodule Atanor.Store do
   1000 for library callers; an instance's `metadata.page_size` is passed by
   `Atanor.Deployments`.
   """
+  @spec list(t, String.t(), String.t() | nil, pos_integer) :: {:ok, [String.t()], String.t() | nil} | {:error, term}
   def list(store, key_prefix, start_after \\ nil, limit \\ 1000) do
     {mod, config, prefix} = handle(store)
     start = start_after && prefix <> start_after
@@ -59,6 +63,7 @@ defmodule Atanor.Store do
   end
 
   @doc "Deletes an object."
+  @spec delete(t, String.t()) :: :ok | {:error, term}
   def delete(store, key) do
     {mod, config, prefix} = handle(store)
     call(mod, :delete, [config, prefix <> key])

@@ -8,6 +8,7 @@ defmodule Atanor.Telemetry do
   Times `fun`, which returns `{:ok, value} | {:error, reason}` (a Plug's conn counts), and emits
   `[:atanor, :call]` with the worker, deployment, cell and outcome.
   """
+  @spec call(Env.t(), term, atom, boolean, (-> term)) :: term
   def call(%Env{} = env, cell, kind, forwarded?, fun) do
     started = System.monotonic_time()
     result = fun.()

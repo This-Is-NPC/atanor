@@ -17,6 +17,7 @@ defmodule Atanor.Sweeps do
                     guard_window_cells guard_error_rate guard_min_cells guard_poll_ms guard_attempts)a
 
   @doc "Creates a running operation and returns it."
+  @spec start(atom, map) :: {:ok, map} | {:error, term}
   def start(instance, attrs) do
     config = Registry.config(instance)
 
@@ -29,34 +30,34 @@ defmodule Atanor.Sweeps do
 
   defp start(instance, config, attrs) do
     now = System.os_time(:millisecond)
-    id = new_id(now)
-    selector = selector!(attrs[:selector] || attrs["selector"], instance)
-    action = action!(attrs[:action] || attrs["action"], config)
+    operation = build_operation(instance, config, attrs, now)
+
+    case Store.put(Store.handle(instance), @prefix <> operation["id"], Jason.encode!(operation), :if_none_match) do
+      {:ok, _etag} ->
+        emit(instance, operation, :started)
+        {:ok, operation}
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp build_operation(instance, config, attrs, now) do
+    selector = selector!(attr(attrs, :selector), instance)
+    action = action!(attr(attrs, :action), config)
     granted!(instance, selector, action)
-    rate = positive!(attrs[:rate_per_s] || attrs["rate_per_s"] || config.sweeps.rate_per_s, :rate_per_s)
-    concurrency = positive!(attrs[:concurrency] || attrs["concurrency"] || config.sweeps.concurrency, :concurrency)
-    page_size = positive!(attrs[:page_size] || attrs["page_size"] || config.sweeps.page_size, :page_size)
-
-    if rate > config.sweeps.rate_per_s,
-      do: raise(ArgumentError, "rate_per_s must not exceed the instance's sweeps rate_per_s")
-
-    if concurrency > config.sweeps.concurrency,
-      do: raise(ArgumentError, "concurrency must not exceed the instance's sweeps concurrency")
-
-    if page_size > config.sweeps.page_size,
-      do: raise(ArgumentError, "page_size must not exceed the instance's sweeps page_size")
-
+    limits = sweep_limits!(attrs, config)
     options = guard_options!(attrs, config)
     undo = undo!(Map.get(attrs, :undo, Map.get(attrs, "undo", config.sweeps.undo)))
 
-    operation = %{
-      "id" => id,
+    %{
+      "id" => new_id(now),
       "state" => "running",
       "selector" => selector,
       "action" => action,
-      "rate_per_s" => rate,
-      "concurrency" => concurrency,
-      "page_size" => page_size,
+      "rate_per_s" => limits.rate,
+      "concurrency" => limits.concurrency,
+      "page_size" => limits.page_size,
       "cursor" => nil,
       "driver" => nil,
       "lease_id" => nil,
@@ -71,18 +72,25 @@ defmodule Atanor.Sweeps do
       "created_at_ms" => now,
       "updated_at_ms" => now
     }
-
-    case Store.put(Store.handle(instance), @prefix <> id, Jason.encode!(operation), :if_none_match) do
-      {:ok, _etag} ->
-        emit(instance, operation, :started)
-        {:ok, operation}
-
-      {:error, reason} ->
-        {:error, reason}
-    end
   end
 
+  defp sweep_limits!(attrs, config) do
+    rate = bounded_positive!(attrs, :rate_per_s, config.sweeps.rate_per_s)
+    concurrency = bounded_positive!(attrs, :concurrency, config.sweeps.concurrency)
+    page_size = bounded_positive!(attrs, :page_size, config.sweeps.page_size)
+    %{rate: rate, concurrency: concurrency, page_size: page_size}
+  end
+
+  defp bounded_positive!(attrs, key, max) do
+    value = positive!(attr(attrs, key) || max, key)
+    if value > max, do: raise(ArgumentError, "#{key} must not exceed the instance's sweeps #{key}")
+    value
+  end
+
+  defp attr(map, key), do: map[key] || map[Atom.to_string(key)]
+
   @doc "Loads one operation."
+  @spec get(atom, String.t()) :: {:ok, map, String.t()} | {:error, term}
   def get(instance, id) do
     with {:ok, body, etag, _meta} <- Store.get(Store.handle(instance), @prefix <> id) do
       {:ok, Jason.decode!(body), etag}
@@ -90,11 +98,13 @@ defmodule Atanor.Sweeps do
   end
 
   @doc "Whether an operation record is in a state that never changes again."
+  @spec terminal?(map) :: boolean
   def terminal?(op), do: op["state"] in ["done", "cancelled", "failed"]
 
   @doc """
   All operation records. A record in `known`, a map of store key to a terminal record, is not read again.
   """
+  @spec list(atom, String.t() | nil, pos_integer, map) :: {:ok, [map]} | {:error, term}
   def list(instance, after_key \\ nil, limit \\ 100, known \\ %{}) do
     with {:ok, keys, _next} <- Store.list(Store.handle(instance), @prefix, after_key, limit) do
       operations =
@@ -117,18 +127,22 @@ defmodule Atanor.Sweeps do
   end
 
   @doc "Pauses a running operation."
+  @spec pause(atom, String.t()) :: {:ok, map} | {:error, term}
   def pause(instance, id), do: control(instance, id, "paused", ["running"])
 
   @doc """
   Resumes a paused or halted operation. A halted operation starts with an empty
   guard window; resuming one halted by its canary accepts the canary.
   """
+  @spec resume(atom, String.t()) :: {:ok, map} | {:error, term}
   def resume(instance, id), do: control(instance, id, "running", ["paused", "halted"])
 
   @doc "Confirms the canary of an operation in `awaiting_confirmation` and continues it."
+  @spec continue(atom, String.t()) :: {:ok, map} | {:error, term}
   def continue(instance, id), do: control(instance, id, "running", ["awaiting_confirmation"])
 
   @doc "Cancels a running, paused, halted or awaiting operation."
+  @spec cancel(atom, String.t()) :: {:ok, map} | {:error, term}
   def cancel(instance, id),
     do: control(instance, id, "cancelled", ["running", "paused", "halted", "awaiting_confirmation"])
 
@@ -141,31 +155,32 @@ defmodule Atanor.Sweeps do
          true <- op["state"] in from do
       now = System.os_time(:millisecond)
       updated = op |> reopen(state) |> Map.merge(%{"state" => state, "updated_at_ms" => now})
-
-      case Store.put(Store.handle(instance), @prefix <> id, Jason.encode!(updated), {:if_match, etag}) do
-        {:ok, _} ->
-          event =
-            case {state, op["state"]} do
-              {"paused", _} -> :paused
-              {"running", "awaiting_confirmation"} -> :continued
-              {"running", _} -> :resumed
-              {"cancelled", _} -> :cancelled
-            end
-
-          emit(instance, op, event)
-          {:ok, updated}
-
-        {:error, :precondition_failed} when attempt < attempts ->
-          control(instance, id, state, from, attempt + 1)
-
-        {:error, reason} ->
-          {:error, reason}
-      end
+      req = %{instance: instance, id: id, state: state, from: from, attempt: attempt, attempts: attempts}
+      put_control(req, op, updated, etag)
     else
       false -> {:error, :invalid_state}
       {:error, _} = error -> error
     end
   end
+
+  defp put_control(%{instance: instance, id: id, state: state, from: from} = req, op, updated, etag) do
+    case Store.put(Store.handle(instance), @prefix <> id, Jason.encode!(updated), {:if_match, etag}) do
+      {:ok, _} ->
+        emit(instance, op, control_event(state, op["state"]))
+        {:ok, updated}
+
+      {:error, :precondition_failed} when req.attempt < req.attempts ->
+        control(instance, id, state, from, req.attempt + 1)
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp control_event("paused", _), do: :paused
+  defp control_event("running", "awaiting_confirmation"), do: :continued
+  defp control_event("running", _), do: :resumed
+  defp control_event("cancelled", _), do: :cancelled
 
   # Leaving `halted` or `awaiting_confirmation` clears the guard window and
   # accepts the canary; a plain pause changes nothing else.
@@ -205,6 +220,7 @@ defmodule Atanor.Sweeps do
   wake a cell. The counts have the same shape; a cell that could not be read
   counts in `errors`.
   """
+  @spec sample_outcomes(atom, String.t(), pos_integer, keyword) :: map | {:error, term}
   def sample_outcomes(instance, id, sample \\ 100, opts \\ []) do
     with {:ok, op, _etag} <- get(instance, id) do
       config = Registry.config(instance)
@@ -278,94 +294,132 @@ defmodule Atanor.Sweeps do
   # Driver entry point. Returns `:again`, `{:wait, ms}`, `:retry`, `:done`,
   # `:stop` or `{:error, reason}` and updates the record with each page's
   # cursor and counters.
+  @spec drive_page(atom, String.t(), String.t()) ::
+          :again | {:wait, non_neg_integer} | :retry | :done | :stop | {:error, term}
   def drive_page(instance, id, lease_id) do
-    config = Registry.config(instance)
-    now = System.os_time(:millisecond)
+    ctx = %{
+      instance: instance,
+      id: id,
+      lease_id: lease_id,
+      config: Registry.config(instance),
+      now: System.os_time(:millisecond)
+    }
 
     with {:ok, op, etag} <- get(instance, id),
-         {:ok, op, etag} <- claim_or_renew(instance, op, etag, id, lease_id, config, now),
+         {:ok, op, etag} <- claim_or_renew(ctx, op, etag),
          true <- op["state"] == "running" do
-      case gate(instance, op, etag, lease_id, config, now) do
-        {:proceed, op, etag} -> drive_cells(instance, op, etag, lease_id, config, now)
+      case gate(ctx, op, etag) do
+        {:proceed, op, etag} -> drive_cells(ctx, op, etag)
         other -> other
       end
     else
       {:error, :conflict} -> :stop
       {:error, _} = error -> error
       false -> :stop
-      _ -> :stop
     end
   end
 
-  defp drive_cells(instance, op, etag, lease_id, config, now) do
-    id = op["id"]
-
-    case next_cells(instance, op) do
+  defp drive_cells(ctx, op, etag) do
+    case next_cells(ctx.instance, op) do
       {:ok, %{cells: [], next: nil}} ->
-        finish(instance, op, etag, "done", lease_id, now)
+        finish(ctx, op, etag, "done")
 
       {:ok, %{cells: cells, next: next}} ->
-        {cells, next} = canary_limit(op, cells, next)
-        {page, error} = dispatch_page(instance, op, cells, config)
-
-        if error do
-          retry_page(instance, op, etag, id, lease_id, config, now, error)
-        else
-          cursor = next || last_cursor(cells, op)
-          counters = merge_counters(op["counters"], page)
-          state = if next == nil, do: "done", else: "running"
-          {state, canary} = canary_after(op, length(cells), state, now)
-
-          changes = %{
-            "cursor" => cursor,
-            "counters" => counters,
-            "state" => state,
-            "canary" => canary,
-            "recent" => recent(op, cells),
-            "undo" => count_positions(op["undo"], page["positions"]),
-            "last_error" => nil,
-            "updated_at_ms" => now,
-            "driver" => if(state == "running", do: op["driver"]),
-            "lease_id" => if(state == "running", do: op["lease_id"]),
-            "lease_until_ms" => if(state == "running", do: now + config.sweeps.lease_ttl_ms, else: 0)
-          }
-
-          case checkpoint(instance, id, etag, Map.merge(op, changes), lease_id) do
-            {:ok, _updated, _etag} ->
-              measurements = Map.new(counters, fn {key, value} -> {String.to_atom(key), value} end)
-
-              :telemetry.execute([:atanor, :sweep, :page], measurements, %{
-                instance: instance,
-                operation: id,
-                cursor: cursor,
-                node: node()
-              })
-
-              case state do
-                "done" ->
-                  emit(instance, op, :done)
-                  :done
-
-                "awaiting_confirmation" ->
-                  emit(instance, op, :awaiting_confirmation)
-                  :stop
-
-                "running" ->
-                  :again
-              end
-
-            {:error, :conflict} ->
-              lease_lost(instance, id)
-
-            {:error, reason} ->
-              {:error, reason}
-          end
-        end
+        dispatch_and_checkpoint(ctx, op, etag, cells, next)
 
       {:error, reason} ->
-        finish(instance, Map.put(op, "last_error", inspect(reason)), etag, "failed", lease_id, now)
+        finish(ctx, Map.put(op, "last_error", inspect(reason)), etag, "failed")
     end
   end
+
+  defp dispatch_and_checkpoint(ctx, op, etag, cells, next) do
+    {cells, next} = canary_limit(op, cells, next)
+    {page, error} = dispatch_page(ctx.instance, op, cells, ctx.config)
+
+    if error do
+      retry_page(ctx, op, etag, error)
+    else
+      commit_page(ctx, op, etag, cells, next, page)
+    end
+  end
+
+  defp commit_page(ctx, op, etag, cells, next, page) do
+    cursor = next || last_cursor(cells, op)
+    counters = merge_counters(op["counters"], page)
+    state = if next == nil, do: "done", else: "running"
+    {state, canary} = canary_after(op, length(cells), state, ctx.now)
+
+    updated =
+      Map.merge(
+        op,
+        page_changes(ctx, op, %{
+          cursor: cursor,
+          counters: counters,
+          state: state,
+          canary: canary,
+          cells: cells,
+          page: page
+        })
+      )
+
+    case checkpoint(ctx.instance, ctx.id, etag, updated) do
+      {:ok, _updated, _etag} ->
+        emit_page(ctx.instance, ctx.id, cursor, counters)
+        conclude_page(ctx.instance, op, state)
+
+      {:error, :conflict} ->
+        lease_lost(ctx.instance, ctx.id)
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp page_changes(ctx, op, %{
+         cursor: cursor,
+         counters: counters,
+         state: state,
+         canary: canary,
+         cells: cells,
+         page: page
+       }) do
+    %{
+      "cursor" => cursor,
+      "counters" => counters,
+      "state" => state,
+      "canary" => canary,
+      "recent" => recent(op, cells),
+      "undo" => count_positions(op["undo"], page["positions"]),
+      "last_error" => nil,
+      "updated_at_ms" => ctx.now,
+      "driver" => if(state == "running", do: op["driver"]),
+      "lease_id" => if(state == "running", do: op["lease_id"]),
+      "lease_until_ms" => if(state == "running", do: ctx.now + ctx.config.sweeps.lease_ttl_ms, else: 0)
+    }
+  end
+
+  defp emit_page(instance, id, cursor, counters) do
+    measurements = Map.new(counters, fn {key, value} -> {String.to_atom(key), value} end)
+
+    :telemetry.execute([:atanor, :sweep, :page], measurements, %{
+      instance: instance,
+      operation: id,
+      cursor: cursor,
+      node: node()
+    })
+  end
+
+  defp conclude_page(instance, op, "done") do
+    emit(instance, op, :done)
+    :done
+  end
+
+  defp conclude_page(instance, op, "awaiting_confirmation") do
+    emit(instance, op, :awaiting_confirmation)
+    :stop
+  end
+
+  defp conclude_page(_instance, _op, "running"), do: :again
 
   defp lease_lost(instance, id) do
     :telemetry.execute([:atanor, :sweep, :lease_lost], %{count: 1}, %{instance: instance, operation: id, node: node()})
@@ -390,6 +444,7 @@ defmodule Atanor.Sweeps do
   @doc false
   # The one validation of the canary and guard options, for the instance's
   # `sweeps:` defaults and for an operation. Returns `:ok` or `{:error, message}`.
+  @spec check_options(map) :: :ok | {:error, String.t()}
   def check_options(options) do
     invalid = for {key, value} <- options, not option?(key, value), do: key
 
@@ -482,58 +537,55 @@ defmodule Atanor.Sweeps do
 
   # Runs before a page: the canary wait, then the polled error-rate guard.
   # Records without a guard (written by an earlier version) are not guarded.
-  defp gate(instance, %{"canary" => %{"until_ms" => until_ms}} = op, etag, lease_id, config, now)
-       when is_integer(until_ms),
-       do: canary_check(instance, op, etag, lease_id, config, now)
+  defp gate(ctx, %{"canary" => %{"until_ms" => until_ms}} = op, etag) when is_integer(until_ms),
+    do: canary_check(ctx, op, etag)
 
-  defp gate(
-         instance,
-         %{"guard" => %{"poll_ms" => poll_ms, "last_at_ms" => last}, "recent" => [_ | _]} = op,
-         etag,
-         lease_id,
-         config,
-         now
-       )
-       when now - last >= poll_ms do
-    case sample_guard(instance, op, now) do
+  defp gate(ctx, %{"guard" => %{"poll_ms" => poll_ms, "last_at_ms" => last}, "recent" => [_ | _]} = op, etag)
+       when ctx.now - last >= poll_ms do
+    case sample_guard(ctx.instance, op, ctx.now) do
       {:ok, op, counts} ->
         if tripped?(op, counts, op["guard"]["min_cells"]),
-          do: halt(instance, op, etag, lease_id, now, "error_rate"),
+          do: halt(ctx, op, etag, "error_rate"),
           else: {:proceed, op, etag}
 
       {:error, op} ->
-        sample_failed(instance, op, etag, lease_id, config, now)
+        sample_failed(ctx, op, etag)
     end
   end
 
-  defp gate(_instance, op, etag, _lease_id, _config, _now), do: {:proceed, op, etag}
+  defp gate(_ctx, op, etag), do: {:proceed, op, etag}
 
-  defp canary_check(instance, op, etag, lease_id, config, now) do
+  defp canary_check(ctx, op, etag) do
     canary = op["canary"]
 
-    if now < canary["until_ms"] do
-      {:wait, canary["until_ms"] - now}
+    if ctx.now < canary["until_ms"] do
+      {:wait, canary["until_ms"] - ctx.now}
     else
-      case sample_guard(instance, op, now) do
-        {:ok, op, counts} ->
-          cond do
-            tripped?(op, counts, min(op["guard"]["min_cells"], canary["dispatched"])) ->
-              halt(instance, op, etag, lease_id, now, "error_rate")
+      evaluate_canary(ctx, op, etag, canary)
+    end
+  end
 
-            counts.pending > 0 and now < canary["started_at_ms"] + canary["timeout_ms"] ->
-              {:wait, op["guard"]["poll_ms"]}
+  defp evaluate_canary(ctx, op, etag, canary) do
+    case sample_guard(ctx.instance, op, ctx.now) do
+      {:ok, op, counts} -> decide_canary(ctx, op, etag, canary, counts)
+      {:error, op} -> sample_failed(ctx, op, etag)
+    end
+  end
 
-            counts.pending > 0 ->
-              halt(instance, op, etag, lease_id, now, "canary_timeout")
+  defp decide_canary(ctx, op, etag, canary, counts) do
+    cond do
+      tripped?(op, counts, min(op["guard"]["min_cells"], canary["dispatched"])) ->
+        halt(ctx, op, etag, "error_rate")
 
-            true ->
-              emit(instance, op, :canary_passed)
-              {:proceed, put_in(op, ["canary", "passed"], true) |> put_in(["canary", "until_ms"], nil), etag}
-          end
+      counts.pending > 0 and ctx.now < canary["started_at_ms"] + canary["timeout_ms"] ->
+        {:wait, op["guard"]["poll_ms"]}
 
-        {:error, op} ->
-          sample_failed(instance, op, etag, lease_id, config, now)
-      end
+      counts.pending > 0 ->
+        halt(ctx, op, etag, "canary_timeout")
+
+      true ->
+        emit(ctx.instance, op, :canary_passed)
+        {:proceed, put_in(op, ["canary", "passed"], true) |> put_in(["canary", "until_ms"], nil), etag}
     end
   end
 
@@ -567,76 +619,68 @@ defmodule Atanor.Sweeps do
   end
 
   # A failed sample is retried; the operation halts only after `attempts` in a row.
-  defp sample_failed(instance, op, etag, lease_id, config, now) do
+  defp sample_failed(ctx, op, etag) do
     if op["guard"]["failures"] >= op["guard"]["attempts"] do
-      halt(instance, op, etag, lease_id, now, "guard_unavailable")
+      halt(ctx, op, etag, "guard_unavailable")
     else
-      retry_page(instance, op, etag, op["id"], lease_id, config, now, :guard_sample)
+      retry_page(ctx, op, etag, :guard_sample)
     end
   end
 
-  defp halt(instance, op, etag, lease_id, now, reason) do
+  defp halt(ctx, op, etag, reason) do
     op = op |> put_in(["guard", "halted"], true) |> Map.put("halt_reason", reason)
-    finish(instance, op, etag, "halted", lease_id, now)
+    finish(ctx, op, etag, "halted")
   end
 
   # A cell that is unavailable while its owner is being taken over is not a
   # failed operation: keep the cursor and retry the page. The per-cell markers
   # make the cells already dispatched in this page harmless to repeat.
-  defp retry_page(instance, op, etag, id, lease_id, config, now, error) do
+  defp retry_page(ctx, op, etag, error) do
     updated =
       Map.merge(op, %{
         "last_error" => inspect(error),
-        "lease_until_ms" => now + config.sweeps.lease_ttl_ms,
-        "updated_at_ms" => now
+        "lease_until_ms" => ctx.now + ctx.config.sweeps.lease_ttl_ms,
+        "updated_at_ms" => ctx.now
       })
 
-    case checkpoint(instance, id, etag, updated, lease_id) do
-      {:ok, _updated, _etag} ->
-        :retry
-
-      {:error, :conflict} ->
-        :stop
-
-      {:error, reason} ->
-        {:error, reason}
+    case checkpoint(ctx.instance, ctx.id, etag, updated) do
+      {:ok, _updated, _etag} -> :retry
+      {:error, :conflict} -> :stop
+      {:error, reason} -> {:error, reason}
     end
   end
 
-  defp claim_or_renew(instance, op, etag, id, lease_id, config, now) do
+  defp claim_or_renew(ctx, op, etag) do
+    me = to_string(node())
+    own? = op["driver"] == me and op["lease_id"] == ctx.lease_id
+
     cond do
-      op["driver"] == to_string(node()) and op["lease_id"] == lease_id and op["lease_until_ms"] > now ->
-        {:ok, op, etag}
-
-      op["driver"] == to_string(node()) and op["lease_id"] == lease_id ->
-        renew(instance, op, etag, id, lease_id, now + config.sweeps.lease_ttl_ms, now)
-
-      op["state"] != "running" ->
-        {:error, :conflict}
-
-      op["lease_until_ms"] > now and op["driver"] != to_string(node()) ->
-        {:error, :conflict}
-
-      true ->
-        updated =
-          Map.merge(op, %{
-            "driver" => to_string(node()),
-            "lease_id" => lease_id,
-            "lease_until_ms" => now + config.sweeps.lease_ttl_ms,
-            "updated_at_ms" => now
-          })
-
-        case Store.put(Store.handle(instance), @prefix <> id, Jason.encode!(updated), {:if_match, etag}) do
-          {:ok, new_etag} -> {:ok, updated, new_etag}
-          {:error, :precondition_failed} -> {:error, :conflict}
-          {:error, reason} -> {:error, reason}
-        end
+      own? and op["lease_until_ms"] > ctx.now -> {:ok, op, etag}
+      own? -> renew(ctx, op, etag)
+      op["state"] != "running" -> {:error, :conflict}
+      op["lease_until_ms"] > ctx.now and op["driver"] != me -> {:error, :conflict}
+      true -> claim(ctx, op, etag, me)
     end
   end
 
-  defp renew(instance, op, etag, id, _lease_id, lease_until, now) do
-    updated = Map.merge(op, %{"lease_until_ms" => lease_until, "updated_at_ms" => now})
+  defp claim(ctx, op, etag, me) do
+    updated =
+      Map.merge(op, %{
+        "driver" => me,
+        "lease_id" => ctx.lease_id,
+        "lease_until_ms" => ctx.now + ctx.config.sweeps.lease_ttl_ms,
+        "updated_at_ms" => ctx.now
+      })
 
+    checkpoint(ctx.instance, ctx.id, etag, updated)
+  end
+
+  defp renew(ctx, op, etag) do
+    updated = Map.merge(op, %{"lease_until_ms" => ctx.now + ctx.config.sweeps.lease_ttl_ms, "updated_at_ms" => ctx.now})
+    checkpoint(ctx.instance, ctx.id, etag, updated)
+  end
+
+  defp checkpoint(instance, id, etag, updated) do
     case Store.put(Store.handle(instance), @prefix <> id, Jason.encode!(updated), {:if_match, etag}) do
       {:ok, new_etag} -> {:ok, updated, new_etag}
       {:error, :precondition_failed} -> {:error, :conflict}
@@ -644,31 +688,23 @@ defmodule Atanor.Sweeps do
     end
   end
 
-  defp checkpoint(instance, id, etag, updated, _lease_id) do
-    case Store.put(Store.handle(instance), @prefix <> id, Jason.encode!(updated), {:if_match, etag}) do
-      {:ok, new_etag} -> {:ok, updated, new_etag}
-      {:error, :precondition_failed} -> {:error, :conflict}
-      {:error, reason} -> {:error, reason}
-    end
-  end
-
-  defp finish(instance, op, etag, state, lease_id, now, counters \\ nil) do
+  defp finish(ctx, op, etag, state, counters \\ nil) do
     updated =
       Map.merge(op, %{
         "state" => state,
         "driver" => nil,
         "lease_id" => nil,
         "lease_until_ms" => 0,
-        "updated_at_ms" => now,
+        "updated_at_ms" => ctx.now,
         "counters" => counters || op["counters"]
       })
 
-    case checkpoint(instance, op["id"], etag, updated, lease_id) do
+    case checkpoint(ctx.instance, op["id"], etag, updated) do
       {:ok, _updated, _etag} ->
         case state do
-          "halted" -> emit(instance, op, :halted, %{reason: op["halt_reason"]})
-          "done" -> emit(instance, op, :done)
-          "failed" -> emit(instance, op, :failed)
+          "halted" -> emit(ctx.instance, op, :halted, %{reason: op["halt_reason"]})
+          "done" -> emit(ctx.instance, op, :done)
+          "failed" -> emit(ctx.instance, op, :failed)
         end
 
         if state == "done", do: :done, else: :stop
@@ -683,6 +719,7 @@ defmodule Atanor.Sweeps do
 
   @doc false
   # Releases a driver's lease without changing the operation state.
+  @spec release(atom, String.t(), String.t()) :: :ok
   def release(instance, id, lease_id) do
     with {:ok, op, etag} <- get(instance, id),
          true <- op["lease_id"] == lease_id do
@@ -696,57 +733,53 @@ defmodule Atanor.Sweeps do
 
   defp dispatch_page(instance, op, cells, config) do
     chunks = Enum.chunk_every(cells, op["concurrency"])
-    rate = op["rate_per_s"]
-    interval = max(div(1_000, rate), 1)
+    interval = max(div(1_000, op["rate_per_s"]), 1)
 
-    start_at = System.monotonic_time(:millisecond)
+    init =
+      {%{"dispatched" => 0, "skipped" => 0, "failed" => 0, "jobs_failed" => 0, "positions" => 0},
+       System.monotonic_time(:millisecond), nil}
 
     {counters, _next_at, error} =
-      Enum.reduce_while(
-        chunks,
-        {%{"dispatched" => 0, "skipped" => 0, "failed" => 0, "jobs_failed" => 0, "positions" => 0}, start_at, nil},
-        fn chunk, {counters, next_at, _} ->
-          {tasks, next_at} =
-            Enum.map_reduce(chunk, next_at, fn cell, at ->
-              now = System.monotonic_time(:millisecond)
-              if at > now, do: Process.sleep(at - now)
-              started = max(now, at)
-
-              task =
-                Task.Supervisor.async_nolink(Atanor.Tasks.name(instance), fn ->
-                  dispatch_cell(instance, op, cell, config)
-                end)
-
-              {task, started + interval}
-            end)
-
-          results = Task.yield_many(tasks, config.sweeps.cell_timeout_ms)
-
-          counters =
-            Enum.reduce(results, counters, fn {task, result}, acc ->
-              outcome =
-                case result do
-                  {:ok, {:ok, {kind, positioned?}}} -> {kind, positioned?}
-                  {:ok, {:error, reason}} -> {:failed, reason}
-                  nil -> Task.shutdown(task, :brutal_kill) && {:failed, :timeout}
-                  {:exit, reason} -> {:failed, reason}
-                end
-
-              case outcome do
-                {:enqueued, positioned?} -> acc |> Map.update!("dispatched", &(&1 + 1)) |> add_position(positioned?)
-                {:skipped, positioned?} -> acc |> Map.update!("skipped", &(&1 + 1)) |> add_position(positioned?)
-                {:failed, reason} -> Map.put(acc, "failed", acc["failed"] + 1) |> Map.put("last_error", reason)
-              end
-            end)
-
-          if counters["last_error"],
-            do: {:halt, {Map.delete(counters, "last_error"), next_at, counters["last_error"]}},
-            else: {:cont, {counters, next_at, nil}}
-        end
-      )
+      Enum.reduce_while(chunks, init, &dispatch_chunk(&1, &2, instance, op, config, interval))
 
     {counters, error}
   end
+
+  defp dispatch_chunk(chunk, {counters, next_at, _}, instance, op, config, interval) do
+    {tasks, next_at} = spawn_chunk(chunk, next_at, instance, op, config, interval)
+    results = Task.yield_many(tasks, config.sweeps.cell_timeout_ms)
+    counters = Enum.reduce(results, counters, &tally_chunk_result/2)
+
+    if counters["last_error"],
+      do: {:halt, {Map.delete(counters, "last_error"), next_at, counters["last_error"]}},
+      else: {:cont, {counters, next_at, nil}}
+  end
+
+  defp spawn_chunk(chunk, next_at, instance, op, config, interval) do
+    Enum.map_reduce(chunk, next_at, fn cell, at ->
+      now = System.monotonic_time(:millisecond)
+      if at > now, do: Process.sleep(at - now)
+      started = max(now, at)
+
+      task =
+        Task.Supervisor.async_nolink(Atanor.Tasks.name(instance), fn -> dispatch_cell(instance, op, cell, config) end)
+
+      {task, started + interval}
+    end)
+  end
+
+  defp tally_chunk_result({task, result}, acc) do
+    case chunk_outcome(task, result) do
+      {:enqueued, positioned?} -> acc |> Map.update!("dispatched", &(&1 + 1)) |> add_position(positioned?)
+      {:skipped, positioned?} -> acc |> Map.update!("skipped", &(&1 + 1)) |> add_position(positioned?)
+      {:failed, reason} -> acc |> Map.put("failed", acc["failed"] + 1) |> Map.put("last_error", reason)
+    end
+  end
+
+  defp chunk_outcome(_task, {:ok, {:ok, {kind, positioned?}}}), do: {kind, positioned?}
+  defp chunk_outcome(_task, {:ok, {:error, reason}}), do: {:failed, reason}
+  defp chunk_outcome(task, nil), do: Task.shutdown(task, :brutal_kill) && {:failed, :timeout}
+  defp chunk_outcome(_task, {:exit, reason}), do: {:failed, reason}
 
   defp add_position(counters, true), do: Map.update!(counters, "positions", &(&1 + 1))
   defp add_position(counters, false), do: counters
@@ -776,7 +809,29 @@ defmodule Atanor.Sweeps do
   end
 
   defp do_dispatch(instance, op, cell, action) do
-    spec = %{
+    spec = job_spec(instance, op, action)
+    undo? = get_in(op, ["undo", "enabled"]) == true
+    features = if undo?, do: [:undo], else: []
+
+    result =
+      Cell.transaction(
+        instance,
+        cell,
+        fn tx ->
+          Schema.ensure!(tx, features)
+          enqueue_with_position(tx, instance, op, cell, spec, undo?)
+        end,
+        idempotent: true,
+        isolated: undo?
+      )
+
+    handle_dispatch_result(result, instance, cell, action)
+  rescue
+    exception -> {:error, Exception.message(exception)}
+  end
+
+  defp job_spec(instance, op, action) do
+    %{
       kind: action["kind"],
       payload: Base.decode64!(action["payload_base64"] || ""),
       scheduled_at_ms:
@@ -790,38 +845,22 @@ defmodule Atanor.Sweeps do
       idempotency_key: action["idempotency_key"],
       operation_id: op["id"]
     }
-
-    undo? = get_in(op, ["undo", "enabled"]) == true
-
-    case Cell.transaction(
-           instance,
-           cell,
-           fn tx ->
-             Schema.ensure!(tx, if(undo?, do: [:undo], else: []))
-             enqueue_with_position(tx, instance, op, cell, spec, undo?)
-           end,
-           idempotent: true,
-           isolated: undo?
-         ) do
-      {:ok, {{:ok, {:duplicate, _id}}, positioned?}} ->
-        {:ok, {:skipped, positioned?}}
-
-      {:ok, {{:ok, _id}, positioned?}} ->
-        if action["mode"] == "run" do
-          _ = Dispatch.internal(instance, cell, {:jobs, Atanor.Alarms.now(Registry.config(instance))})
-        end
-
-        {:ok, {:enqueued, positioned?}}
-
-      {:ok, {{:error, reason}, _positioned}} ->
-        {:error, reason}
-
-      {:error, reason} ->
-        {:error, reason}
-    end
-  rescue
-    exception -> {:error, Exception.message(exception)}
   end
+
+  defp handle_dispatch_result({:ok, {{:ok, {:duplicate, _id}}, positioned?}}, _instance, _cell, _action),
+    do: {:ok, {:skipped, positioned?}}
+
+  defp handle_dispatch_result({:ok, {{:ok, _id}, positioned?}}, instance, cell, action) do
+    _ =
+      if action["mode"] == "run" do
+        Dispatch.internal(instance, cell, {:jobs, Atanor.Alarms.now(Registry.config(instance))})
+      end
+
+    {:ok, {:enqueued, positioned?}}
+  end
+
+  defp handle_dispatch_result({:ok, {{:error, reason}, _positioned}}, _instance, _cell, _action), do: {:error, reason}
+  defp handle_dispatch_result({:error, reason}, _instance, _cell, _action), do: {:error, reason}
 
   # The position row shares the job's transaction: a failed insert rolls both
   # back. A replay finds the operation marker (`:duplicate`) and adds no row;
@@ -848,6 +887,7 @@ defmodule Atanor.Sweeps do
   # -- selectors ---------------------------------------------------------------
 
   @doc false
+  @spec next_cells(atom, map) :: {:ok, %{cells: [Cell.address()], next: String.t() | nil}} | {:error, term}
   def next_cells(instance, op) do
     selector = op["selector"]
     cursor = op["cursor"]
@@ -913,6 +953,7 @@ defmodule Atanor.Sweeps do
   @doc false
   # Every page of the operation's selector from its cursor: `{:ok, cells}`, then
   # `{:error, reason}` and the end if a page cannot be listed.
+  @spec pages(atom, map) :: Enumerable.t()
   def pages(instance, op) do
     Stream.resource(
       fn -> op end,
@@ -974,31 +1015,49 @@ defmodule Atanor.Sweeps do
   defp selector!(other, _instance), do: raise(ArgumentError, "invalid selector: #{inspect(other, limit: 10)}")
 
   defp action!(action, config) when is_map(action) do
-    worker = action["worker"] || action[:worker]
-    kind = action["kind"] || action[:kind]
-    payload = action["payload_base64"] || action[:payload_base64] || ""
-    unless is_binary(worker) and worker =~ ~r/\A[a-z0-9_-]+\z/, do: raise(ArgumentError, "invalid action worker")
-    unless is_binary(kind) and kind != "" and byte_size(kind) <= 100, do: raise(ArgumentError, "invalid action kind")
-    payload = Base.decode64!(payload)
-    if byte_size(payload) > config.jobs.max_payload_bytes, do: raise(ArgumentError, "action payload is too large")
-
-    mode = action["mode"] || action[:mode] || "enqueue"
-    unless mode in ["enqueue", "run"], do: raise(ArgumentError, "invalid action mode")
+    worker = action_worker!(action)
+    kind = action_kind!(action)
+    payload = action_payload!(action, config)
+    mode = action_mode!(action)
 
     %{
       "mode" => mode,
       "worker" => worker,
       "kind" => kind,
       "payload_base64" => Base.encode64(payload),
-      "scheduled_at_ms" => action["scheduled_at_ms"] || action[:scheduled_at_ms],
-      "max_attempts" => action["max_attempts"] || action[:max_attempts],
-      "unique_key" => action["unique_key"] || action[:unique_key],
-      "unique_period" => action["unique_period"] || action[:unique_period],
-      "idempotency_key" => action["idempotency_key"] || action[:idempotency_key]
+      "scheduled_at_ms" => attr(action, :scheduled_at_ms),
+      "max_attempts" => attr(action, :max_attempts),
+      "unique_key" => attr(action, :unique_key),
+      "unique_period" => attr(action, :unique_period),
+      "idempotency_key" => attr(action, :idempotency_key)
     }
   end
 
   defp action!(other, _config), do: raise(ArgumentError, "invalid action: #{inspect(other, limit: 10)}")
+
+  defp action_worker!(action) do
+    worker = attr(action, :worker)
+    unless is_binary(worker) and worker =~ ~r/\A[a-z0-9_-]+\z/, do: raise(ArgumentError, "invalid action worker")
+    worker
+  end
+
+  defp action_kind!(action) do
+    kind = attr(action, :kind)
+    unless is_binary(kind) and kind != "" and byte_size(kind) <= 100, do: raise(ArgumentError, "invalid action kind")
+    kind
+  end
+
+  defp action_payload!(action, config) do
+    payload = Base.decode64!(attr(action, :payload_base64) || "")
+    if byte_size(payload) > config.jobs.max_payload_bytes, do: raise(ArgumentError, "action payload is too large")
+    payload
+  end
+
+  defp action_mode!(action) do
+    mode = attr(action, :mode) || "enqueue"
+    unless mode in ["enqueue", "run"], do: raise(ArgumentError, "invalid action mode")
+    mode
+  end
 
   defp namespace!(instance, ns) do
     with :ok <- Cell.validate_namespace(ns),

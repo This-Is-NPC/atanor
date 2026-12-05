@@ -14,8 +14,8 @@ defmodule Atanor.Deployments do
   (1,000 by default); a store handle uses the same default.
   """
 
-  alias Atanor.{Manifest, Package, Registry, Store}
   alias Atanor.Deployments.{Head, Watcher}
+  alias Atanor.{Manifest, Package, Registry, Store}
 
   @defaults %{max_previous: 20, max_attempts: 16}
   @default_page_size 1_000
@@ -61,18 +61,22 @@ defmodule Atanor.Deployments do
   @spec list(Store.t()) :: {:ok, [Head.t()]} | {:error, term}
   def list(store) do
     with {:ok, workers} <- workers(store) do
-      workers
-      |> Enum.reduce_while({:ok, []}, fn worker, {:ok, acc} ->
-        case head(store, worker) do
-          {:ok, head} -> {:cont, {:ok, [head | acc]}}
-          {:error, :not_found} -> {:cont, {:ok, acc}}
-          {:error, _} = error -> {:halt, error}
-        end
-      end)
-      |> case do
-        {:ok, heads} -> {:ok, Enum.reverse(heads)}
-        error -> error
+      fetch_heads(store, workers)
+    end
+  end
+
+  defp fetch_heads(store, workers) do
+    workers
+    |> Enum.reduce_while({:ok, []}, fn worker, {:ok, acc} ->
+      case head(store, worker) do
+        {:ok, head} -> {:cont, {:ok, [head | acc]}}
+        {:error, :not_found} -> {:cont, {:ok, acc}}
+        {:error, _} = error -> {:halt, error}
       end
+    end)
+    |> case do
+      {:ok, heads} -> {:ok, Enum.reverse(heads)}
+      error -> error
     end
   end
 
@@ -307,15 +311,36 @@ defmodule Atanor.Deployments do
       end
 
     case fun.(head) do
-      {:keep, head} -> {:ok, head}
-      {:error, _} = error -> error
-      {:change, new} -> write(store, worker, new, condition, fun, settings, attempt)
+      {:keep, head} ->
+        {:ok, head}
+
+      {:error, _} = error ->
+        error
+
+      {:change, new} ->
+        write(%{
+          store: store,
+          worker: worker,
+          head: new,
+          condition: condition,
+          fun: fun,
+          settings: settings,
+          attempt: attempt
+        })
     end
   catch
     {:error, _} = error -> error
   end
 
-  defp write(store, worker, head, condition, fun, settings, attempt) do
+  defp write(%{
+         store: store,
+         worker: worker,
+         head: head,
+         condition: condition,
+         fun: fun,
+         settings: settings,
+         attempt: attempt
+       }) do
     head = %{head | revision: head.revision + 1, updated_at: DateTime.to_iso8601(DateTime.utc_now())}
 
     case Store.put(store, key(worker), Head.encode(head), condition) do

@@ -72,24 +72,24 @@ defmodule Atanor.Jobs.Cron do
   defp search(spec, ms, limit) do
     {{year, month, day}, {hour, minute, _second}} = :calendar.system_time_to_universal_time(div(ms, 1000), :second)
 
-    cond do
-      not MapSet.member?(spec.month, month) ->
-        {next_year, next_month} = if month == 12, do: {year + 1, 1}, else: {year, month + 1}
-        search(spec, seconds({next_year, next_month, 1}, {0, 0, 0}) * 1000, limit)
-
-      not day?(spec, year, month, day) ->
-        search(spec, seconds({year, month, day}, {0, 0, 0}) * 1000 + 86_400_000, limit)
-
-      not MapSet.member?(spec.hour, hour) ->
-        search(spec, seconds({year, month, day}, {hour, 0, 0}) * 1000 + 3_600_000, limit)
-
-      MapSet.member?(spec.minute, minute) ->
-        {:ok, ms}
-
-      true ->
-        search(spec, ms + 60_000, limit)
+    case next_step(spec, {year, month, day}, {hour, minute}, ms) do
+      :match -> {:ok, ms}
+      next_ms -> search(spec, next_ms, limit)
     end
   end
+
+  defp next_step(spec, {year, month, day} = date, {hour, minute}, ms) do
+    cond do
+      not MapSet.member?(spec.month, month) -> next_month_ms(year, month)
+      not day?(spec, year, month, day) -> seconds(date, {0, 0, 0}) * 1000 + 86_400_000
+      not MapSet.member?(spec.hour, hour) -> seconds(date, {hour, 0, 0}) * 1000 + 3_600_000
+      MapSet.member?(spec.minute, minute) -> :match
+      true -> ms + 60_000
+    end
+  end
+
+  defp next_month_ms(year, 12), do: seconds({year + 1, 1, 1}, {0, 0, 0}) * 1000
+  defp next_month_ms(year, month), do: seconds({year, month + 1, 1}, {0, 0, 0}) * 1000
 
   defp seconds(date, time), do: :calendar.datetime_to_gregorian_seconds({date, time}) - @unix_epoch
 

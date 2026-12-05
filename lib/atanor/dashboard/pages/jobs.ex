@@ -5,6 +5,7 @@ if Code.ensure_loaded?(Phoenix.LiveDashboard) do
 
     alias Atanor.{Cell, Overview}
 
+    @spec load(Phoenix.LiveView.Socket.t()) :: Phoenix.LiveView.Socket.t()
     def load(socket) do
       socket =
         assign(socket,
@@ -61,6 +62,7 @@ if Code.ensure_loaded?(Phoenix.LiveDashboard) do
       "#{c["dispatched"] || 0} / #{c["skipped"] || 0} / #{c["failed"] || 0}"
     end
 
+    @spec render(map()) :: Phoenix.LiveView.Rendered.t()
     def render(assigns) do
       ~H"""
       <.error error={@error} />

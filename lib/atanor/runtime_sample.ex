@@ -3,6 +3,8 @@ defmodule Atanor.RuntimeSample do
   # What a node's memory is made of right now (`GET /runtime`, design §10): VM memory by type, the biggest ETS
   # tables and processes, the cgroup v2 counters and the native Wasm gauges. One bounded scan, no locks.
 
+  alias Atanor.Wasm.Stats
+
   @top_ets 5
   @top_processes 10
   @scan_cap 100_000
@@ -60,6 +62,7 @@ defmodule Atanor.RuntimeSample do
   end
 
   @doc false
+  @spec top([{pid, map}], atom) :: [map]
   def top(infos, key) do
     infos
     |> Enum.sort_by(fn {_pid, info} -> info[key] end, :desc)
@@ -128,7 +131,7 @@ defmodule Atanor.RuntimeSample do
   end
 
   defp wasm do
-    Atanor.Wasm.Stats.read()
+    Stats.read()
   rescue
     _ -> nil
   end

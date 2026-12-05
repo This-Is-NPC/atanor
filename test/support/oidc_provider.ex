@@ -17,7 +17,10 @@ defmodule Atanor.Test.OIDCProvider do
   @doc "Starts the provider; `issuer:` overrides the issuer the discovery document names."
   def start(opts \\ []) do
     {:ok, agent} = Agent.start_link(fn -> %{keys: %{}, jwks_hits: 0, discovery_hits: 0, issuer: nil, fail: false} end)
-    {:ok, server} = Bandit.start_link(plug: {__MODULE__, agent}, port: 0, ip: {127, 0, 0, 1}, startup_log: false)
+
+    {:ok, server} =
+      Bandit.start_link(plug: {__MODULE__, {:agent, agent}}, port: 0, ip: {127, 0, 0, 1}, startup_log: false)
+
     {:ok, {_, port}} = ThousandIsland.listener_info(server)
     issuer = Keyword.get(opts, :issuer, "http://127.0.0.1:#{port}")
     Agent.update(agent, &%{&1 | issuer: issuer})
@@ -74,10 +77,10 @@ defmodule Atanor.Test.OIDCProvider do
   end
 
   @impl true
-  def init(agent), do: agent
+  def init({:agent, agent}), do: {:agent, agent}
 
   @impl true
-  def call(conn, agent) do
+  def call(conn, {:agent, agent}) do
     state = Agent.get_and_update(agent, fn s -> {s, count(s, conn.request_path)} end)
 
     cond do

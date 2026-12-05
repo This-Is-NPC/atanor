@@ -66,62 +66,23 @@ defmodule Atanor.Wasm.Host do
   defp run(env, :batch, [ns, key, statements]) do
     cap = Registry.config(env.instance).wasm.max_batch_bytes
 
-    result =
-      Env.transaction(env, {ns, key}, fn tx ->
-        statements
-        |> Enum.map(&Tuple.to_list/1)
-        |> Enum.reduce({[], 0}, fn [sql, params], acc ->
-          with {:ok, result} <- Tx.execute(tx, sql, Enum.map(params, &param/1)),
-               {:ok, acc} <- add_result(acc, result, cap) do
-            acc
-          else
-            {:error, reason} -> Tx.rollback(tx, reason)
-          end
-        end)
-        |> elem(0)
-        |> Enum.reverse()
-      end)
-
-    case result do
+    case Env.transaction(env, {ns, key}, fn tx -> run_batch_statements(tx, statements, cap) end) do
       {:ok, results} -> {:ok, Enum.map(results, &wire_rows/1)}
       error -> error(error)
     end
   end
 
   defp run(env, :enqueue, [ns, key, kind, payload, scheduled, max, unique, period, idempotency]) do
-    spec = %{
-      kind: kind,
-      payload: payload,
-      scheduled_at_ms: scheduled,
-      max_attempts: max,
-      unique_key: unique,
-      unique_period: period,
-      idempotency_key: idempotency
-    }
-
+    spec = job_spec(kind, payload, {scheduled, max, unique, period, idempotency})
     env |> Env.enqueue({ns, key}, spec) |> job_id()
   end
 
   defp run(env, :enqueue_batch, [ns, key, statements, kind, payload, scheduled, max, unique, period, idempotency]) do
-    spec = %{
-      kind: kind,
-      payload: payload,
-      scheduled_at_ms: scheduled,
-      max_attempts: max,
-      unique_key: unique,
-      unique_period: period,
-      idempotency_key: idempotency
-    }
+    spec = job_spec(kind, payload, {scheduled, max, unique, period, idempotency})
 
     result =
       Env.transaction(env, {ns, key}, fn tx ->
-        for [sql, params] <- Enum.map(statements, &Tuple.to_list/1) do
-          case Tx.execute(tx, sql, Enum.map(params, &param/1)) do
-            {:ok, _} -> :ok
-            {:error, reason} -> Tx.rollback(tx, reason)
-          end
-        end
-
+        _ = run_enqueue_statements(tx, statements)
         Atanor.Jobs.enqueue(tx, env, {ns, key}, spec)
       end)
 
@@ -173,6 +134,44 @@ defmodule Atanor.Wasm.Host do
     env |> Env.call(worker, request) |> response()
   end
 
+  defp run_batch_statements(tx, statements, cap) do
+    statements
+    |> Enum.map(&Tuple.to_list/1)
+    |> Enum.reduce({[], 0}, fn [sql, params], acc -> exec_batch_statement(tx, sql, params, acc, cap) end)
+    |> elem(0)
+    |> Enum.reverse()
+  end
+
+  defp exec_batch_statement(tx, sql, params, acc, cap) do
+    with {:ok, result} <- Tx.execute(tx, sql, Enum.map(params, &param/1)),
+         {:ok, acc} <- add_result(acc, result, cap) do
+      acc
+    else
+      {:error, reason} -> Tx.rollback(tx, reason)
+    end
+  end
+
+  defp run_enqueue_statements(tx, statements) do
+    for [sql, params] <- Enum.map(statements, &Tuple.to_list/1) do
+      case Tx.execute(tx, sql, Enum.map(params, &param/1)) do
+        {:ok, _} -> :ok
+        {:error, reason} -> Tx.rollback(tx, reason)
+      end
+    end
+  end
+
+  defp job_spec(kind, payload, {scheduled, max, unique, period, idempotency}) do
+    %{
+      kind: kind,
+      payload: payload,
+      scheduled_at_ms: scheduled,
+      max_attempts: max,
+      unique_key: unique,
+      unique_period: period,
+      idempotency_key: idempotency
+    }
+  end
+
   defp http(env, [method, scheme, host, port, path, query, headers, body], timeout_ms) do
     request = %Request{
       method: method,
@@ -205,9 +204,17 @@ defmodule Atanor.Wasm.Host do
   # Text and blobs count by length, any other value 8 bytes.
   @spec result_bytes(%{columns: [binary], rows: [list]}) :: non_neg_integer
   def result_bytes(%{columns: columns, rows: rows}) do
-    Enum.reduce(columns, 0, &(byte_size(&1) + &2)) +
-      Enum.reduce(rows, 0, fn row, acc -> Enum.reduce(row, acc, &(value_bytes(&1) + &2)) end)
+    sum_columns(columns, 0) + sum_rows(rows, 0)
   end
+
+  defp sum_columns([], acc), do: acc
+  defp sum_columns([col | rest], acc), do: sum_columns(rest, acc + byte_size(col))
+
+  defp sum_rows([], acc), do: acc
+  defp sum_rows([row | rest], acc), do: sum_rows(rest, sum_row(row, acc))
+
+  defp sum_row([], acc), do: acc
+  defp sum_row([value | rest], acc), do: sum_row(rest, acc + value_bytes(value))
 
   defp value_bytes(value) when is_binary(value), do: byte_size(value)
   defp value_bytes({:blob, value}) when is_binary(value), do: byte_size(value)
@@ -230,14 +237,12 @@ defmodule Atanor.Wasm.Host do
 
   defp wire_rows(%{columns: columns, rows: rows}), do: {columns, rows}
 
-  defp response({:ok, %{status: status, headers: headers, body: body}}), do: {:ok, {status, headers, to_binary(body)}}
+  defp response({:ok, %{status: status, headers: headers, body: body}}), do: {:ok, {status, headers, body}}
   defp response(other), do: error(other)
-
-  defp to_binary(body) when is_binary(body), do: body
-  defp to_binary(body), do: IO.iodata_to_binary(body)
 
   @doc false
   # The guest's view of an error answer of a cell or worker function.
+  @spec error({:error, term}) :: {:error, :not_granted | :failed, String.t()}
   def error({:error, {:not_granted, binding}}), do: {:error, :not_granted, describe(binding)}
   def error({:error, {:invalid_option, key}}), do: {:error, :failed, "invalid option: #{key}"}
   def error({:error, reason}) when is_binary(reason), do: {:error, :failed, reason}

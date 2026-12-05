@@ -236,11 +236,22 @@ defmodule Atanor.Rehearsal do
     if namespaces == [] do
       %{state: "done", reason: "nothing_to_rehearse", cells: [], summary: summary([], %{}, %{}, options, namespaces)}
     else
-      with {:ok, selected, sampling} <- sample(config, namespaces, options) do
-        cells = run_cells(instance, config, record, namespaces, selected, options, dir)
-        conclude(cells, sampling, options, namespaces)
-      else
-        {:error, reason} -> %{state: "failed", cells: [], summary: nil, error: failure("sampling", reason)}
+      case sample(config, namespaces, options) do
+        {:ok, selected, sampling} ->
+          run = %{
+            instance: instance,
+            config: config,
+            record: record,
+            namespaces: namespaces,
+            options: options,
+            dir: dir
+          }
+
+          cells = run_cells(run, selected)
+          conclude(cells, sampling, options, namespaces)
+
+        {:error, reason} ->
+          %{state: "failed", cells: [], summary: nil, error: failure("sampling", reason)}
       end
     end
   end
@@ -348,53 +359,48 @@ defmodule Atanor.Rehearsal do
     seen = seen + 1
     item = {id, location}
 
-    cond do
-      map_size(kept) < want ->
-        %{acc | seen: seen, kept: Map.put(kept, map_size(kept), item)}
-
-      true ->
-        {slot, rand} = :rand.uniform_s(seen, acc.rand)
-        kept = if slot <= want, do: Map.put(kept, slot - 1, item), else: kept
-        %{acc | seen: seen, kept: kept, rand: rand}
+    if map_size(kept) < want do
+      %{acc | seen: seen, kept: Map.put(kept, map_size(kept), item)}
+    else
+      {slot, rand} = :rand.uniform_s(seen, acc.rand)
+      kept = if slot <= want, do: Map.put(kept, slot - 1, item), else: kept
+      %{acc | seen: seen, kept: kept, rand: rand}
     end
   end
 
   # -- cells ------------------------------------------------------------------------
 
-  defp run_cells(instance, config, record, namespaces, selected, options, dir) do
-    migrations = Map.new(namespaces)
+  defp run_cells(%{instance: instance, config: config, record: record} = run, selected) do
+    migrations = Map.new(run.namespaces)
     clock = Alambique.Feed.ctx(config.alambique).clock
     total = length(selected)
-    tasks = Atanor.Tasks.name(instance)
 
     stream =
-      selected
-      |> Enum.with_index()
-      |> then(
-        &Task.Supervisor.async_stream_nolink(
-          tasks,
-          &1,
-          fn {{id, location}, index} ->
-            ns = id |> String.split(".", parts: 2) |> hd()
-
-            report =
-              Cell.run(%{location: location, clock: clock}, id, migrations[ns], Path.join(dir, "#{index}.db"), options)
-
-            Map.put(report, "frozen", frozen(config, id))
-          end,
-          max_concurrency: config.rehearsal.concurrency,
-          timeout: :infinity,
-          ordered: false
-        )
+      Task.Supervisor.async_stream_nolink(
+        Atanor.Tasks.name(instance),
+        Enum.with_index(selected),
+        &rehearse_cell(&1, config, clock, migrations, run.options, run.dir),
+        max_concurrency: config.rehearsal.concurrency,
+        timeout: :infinity,
+        ordered: false
       )
 
     checkpoint(instance, record["id"], 0, total)
+    collect_cells(stream, instance, record["id"], total)
+  end
 
+  defp rehearse_cell({{id, location}, index}, config, clock, migrations, options, dir) do
+    ns = id |> String.split(".", parts: 2) |> hd()
+    report = Cell.run(%{location: location, clock: clock}, id, migrations[ns], Path.join(dir, "#{index}.db"), options)
+    Map.put(report, "frozen", frozen(config, id))
+  end
+
+  defp collect_cells(stream, instance, record_id, total) do
     {cancelled?, cells} =
       Enum.reduce_while(stream, {false, []}, fn result, {_, done} ->
         done = [cell_report(result) | done]
 
-        case checkpoint(instance, record["id"], length(done), total) do
+        case checkpoint(instance, record_id, length(done), total) do
           :cancel -> {:halt, {true, done}}
           :continue -> {:cont, {false, done}}
         end
@@ -448,18 +454,6 @@ defmodule Atanor.Rehearsal do
   defp summary(cells, sampling, groups, options, namespaces) do
     outcomes = Enum.frequencies_by(cells, & &1["outcome"])
 
-    versions =
-      for {ns, migrations} <- namespaces, into: %{} do
-        from = for %{"namespace" => ^ns, "from_version" => version} <- cells, do: version
-
-        {ns,
-         %{
-           "from_min" => Enum.min(from, fn -> nil end),
-           "from_max" => Enum.max(from, fn -> nil end),
-           "to" => migrations |> List.last() |> elem(0)
-         }}
-      end
-
     %{
       "namespaces" => length(namespaces),
       "scanned" => sampling |> Map.values() |> Enum.sum_by(& &1["scanned"]),
@@ -470,10 +464,23 @@ defmodule Atanor.Rehearsal do
       "schema_consistent" => Enum.all?(groups, fn {_ns, hashes} -> map_size(hashes) == 1 end),
       "schema_groups" => groups,
       "max_duration_ms" => cells |> Enum.map(&(&1["duration_ms"] || 0)) |> Enum.max(fn -> 0 end),
-      "versions" => versions,
+      "versions" => summary_versions(cells, namespaces),
       "sampling" => sampling,
       "max_cells_reached" => length(cells) >= options.max_cells
     }
+  end
+
+  defp summary_versions(cells, namespaces) do
+    for {ns, migrations} <- namespaces, into: %{} do
+      from = for %{"namespace" => ^ns, "from_version" => version} <- cells, do: version
+
+      {ns,
+       %{
+         "from_min" => Enum.min(from, fn -> nil end),
+         "from_max" => Enum.max(from, fn -> nil end),
+         "to" => migrations |> List.last() |> elem(0)
+       }}
+    end
   end
 
   defp failure(stage, reason) do

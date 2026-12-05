@@ -20,11 +20,13 @@ defmodule Atanor.Overview do
   }
 
   alias Atanor.Admin.Reason
-  alias Atanor.Deployments.Watcher
+  alias Atanor.Deployments.{Head, Watcher}
 
   @doc "The nodes of the instance."
+  @spec nodes(atom) :: [node]
   def nodes(name), do: Watcher.nodes(name)
 
+  @spec health(atom) :: map
   def health(name) do
     %{
       status: status(Registry.state(name)),
@@ -40,6 +42,7 @@ defmodule Atanor.Overview do
   location's own and, under `feed`, the one of its feed objects.
   It never changes `ready/1`: see design §10.2 for why an open breaker does not take the node out.
   """
+  @spec store_breakers(atom) :: map
   def store_breakers(name) do
     for {location, breaker} <- Alambique.breaker_status(alambique(name)), into: %{} do
       {location, breaker |> state_string() |> Map.update!(:feed, &state_string/1)}
@@ -72,9 +75,11 @@ defmodule Atanor.Overview do
   defp format_failure_reason(reason), do: inspect(reason)
 
   @doc "The state of this node's drain, as the admin API shows it (design §8.11)."
+  @spec drain(atom) :: map
   def drain(name), do: name |> Atanor.drain_status() |> drain_body()
 
   @doc false
+  @spec drain_body(map) :: map
   def drain_body(status) do
     errors =
       for {cell, reason} <- Map.get(status, :errors, []),
@@ -87,6 +92,7 @@ defmodule Atanor.Overview do
   defp to_string_or_inspect(other), do: inspect(other)
 
   @doc "Whether this node serves, for a load balancer: the HTTP status and the body."
+  @spec ready(atom) :: {200 | 503, map}
   def ready(name) do
     case Registry.state(name) do
       :ready -> {200, %{status: "ready", node: node()}}
@@ -101,6 +107,7 @@ defmodule Atanor.Overview do
   the majority answers calls with 503 `no_quorum` (design §8.10); with `takeover.quorum` off it
   never does, so the quorum is not asked.
   """
+  @spec serving(atom) :: {200 | 503, map}
   def serving(name) do
     case ready(name) do
       {200, body} ->
@@ -129,6 +136,7 @@ defmodule Atanor.Overview do
   (`:hosts`, `:http_allow`, `:namespaces`) it enforces (`GET /runtime`); the cgroup is the one of
   `:memory` `:cgroup_path`.
   """
+  @spec runtime(atom) :: map
   def runtime(name) do
     name
     |> Atanor.RuntimeSample.sample(Path.dirname(Registry.config(name).memory.cgroup_path))
@@ -152,6 +160,7 @@ defmodule Atanor.Overview do
   end
 
   @doc "The HTTP and TCP routes this node serves."
+  @spec routes(atom) :: map
   def routes(name) do
     tcp =
       for listener <- Enum.sort(Registry.listeners(name)), {:ok, port} <- [TCP.port(name, listener)] do
@@ -168,6 +177,7 @@ defmodule Atanor.Overview do
   end
 
   @doc "How this node sees each of its peers: the failure detector's state, phi and last heartbeat."
+  @spec peers(atom) :: map
   def peers(name) do
     nodes =
       for peer <- Detector.peers(name) do
@@ -183,6 +193,7 @@ defmodule Atanor.Overview do
   end
 
   @doc "The placement of hot cells as this node sees it (design §8.15)."
+  @spec hot_cells(atom) :: map
   def hot_cells(name) do
     case Atanor.HotCells.status(name) do
       {:error, :disabled} -> %{enabled: false, node: node()}
@@ -196,6 +207,7 @@ defmodule Atanor.Overview do
   defp stringify(term), do: term
 
   @doc "The platform says that `node` is gone (design §8.9)."
+  @spec gone(atom, String.t()) :: {:ok, map} | {:error, term}
   def gone(name, node) do
     case Enum.find(Detector.peers(name), &(Atom.to_string(&1.node) == node)) do
       nil -> {:error, :unknown_node}
@@ -204,12 +216,14 @@ defmodule Atanor.Overview do
   end
 
   @doc "The heads of all workers, from the store."
+  @spec workers(atom) :: {:ok, map} | {:error, term}
   def workers(name) do
     with {:ok, heads} <- Deployments.list(name),
-         do: {:ok, %{workers: Enum.map(heads, &Atanor.Deployments.Head.to_map/1)}}
+         do: {:ok, %{workers: Enum.map(heads, &Head.to_map/1)}}
   end
 
   @doc "The head of one worker and the manifest this node serves for it."
+  @spec worker(atom, String.t()) :: {:ok, map} | {:error, term}
   def worker(name, worker) do
     with {:ok, head} <- Deployments.head(name, worker) do
       deployment =
@@ -218,11 +232,12 @@ defmodule Atanor.Overview do
           :error -> nil
         end
 
-      {:ok, Map.put(Atanor.Deployments.Head.to_map(head), :deployment, deployment)}
+      {:ok, Map.put(Head.to_map(head), :deployment, deployment)}
     end
   end
 
   @doc "What this node applied for each worker, with the reason when it could not."
+  @spec deployments(atom) :: map
   def deployments(name) do
     status = Deployments.status(name)
 
@@ -245,12 +260,15 @@ defmodule Atanor.Overview do
   end
 
   @doc "One page of crash reports."
+  @spec crashes(atom, keyword) :: {:ok, map} | {:error, term}
   def crashes(name, opts), do: Diagnostics.list(name, opts)
 
   @doc "One crash report."
+  @spec crash(atom, String.t(), String.t()) :: {:ok, map} | {:error, term}
   def crash(name, node, id), do: Diagnostics.get(name, node, id)
 
   @doc "Lets a frozen cell wake again and forgets its recorded crashes."
+  @spec unfreeze(atom, Cell.address()) :: :ok | {:error, term}
   def unfreeze(name, {ns, key}) do
     with {:ok, id} <- Cell.id({ns, key}) do
       Alambique.unfreeze(Registry.config(name).alambique, id)
@@ -258,9 +276,11 @@ defmodule Atanor.Overview do
   end
 
   @doc "The number of live cells on this node."
+  @spec cells_count(atom) :: %{count: non_neg_integer}
   def cells_count(name), do: %{count: Alambique.cells(alambique(name), limit: 1).count}
 
   @doc "One page of the live cells of this node, in id order, after `after_id`."
+  @spec cells_page(atom, String.t() | nil, pos_integer) :: %{cells: [map], next: String.t() | nil}
   def cells_page(name, after_id, limit) do
     page = Alambique.cells(alambique(name), after: after_id, limit: limit)
     cells = for id <- page.cells, {:ok, {ns, key}} <- [Cell.parse(id)], do: %{namespace: ns, key: key, id: id}
@@ -268,18 +288,23 @@ defmodule Atanor.Overview do
   end
 
   @doc "One page of the pending alarms of the instance, from the store index."
+  @spec alarms_page(atom, String.t() | nil, pos_integer) :: {:ok, map} | {:error, term}
   def alarms_page(name, after_key, limit), do: Alarms.pending(name, after_key, limit)
 
   @doc "The job slots of this node."
+  @spec jobs_stats(atom) :: map
   def jobs_stats(name), do: Jobs.stats(name)
 
   @doc "One page of a cell's jobs."
+  @spec jobs_page(atom, Cell.address(), keyword) :: {:ok, map} | {:error, term}
   def jobs_page(name, {ns, key}, opts), do: Jobs.page(name, {ns, key}, opts)
 
   @doc "One job of a cell."
+  @spec job(atom, Cell.address(), String.t()) :: {:ok, map} | {:error, term}
   def job(name, {ns, key}, id), do: Jobs.get(name, {ns, key}, id)
 
   @doc "The dead-letter index, newest last."
+  @spec dead_letters(atom, String.t() | nil, pos_integer) :: {:ok, map} | {:error, term}
   def dead_letters(name, after_key, limit) do
     with {:ok, keys, _next} <- Store.list(Store.handle(name), "jobs/dead/", after_key, limit + 1) do
       {page, rest} = Enum.split(keys, limit)
@@ -294,9 +319,11 @@ defmodule Atanor.Overview do
   end
 
   @doc "The operation records."
+  @spec operations(atom, String.t() | nil, pos_integer) :: {:ok, [map]} | {:error, term}
   def operations(name, after_key \\ nil, limit \\ 100), do: Sweeps.list(name, after_key, limit)
 
   @doc "One operation."
+  @spec operation(atom, String.t()) :: {:ok, map} | {:error, term}
   def operation(name, id) do
     case Sweeps.get(name, id) do
       {:ok, op, _etag} -> {:ok, op}
@@ -306,6 +333,7 @@ defmodule Atanor.Overview do
   end
 
   @doc "Asks every node of the instance for `fun`; a node that fails is marked."
+  @spec gather(atom, atom, list) :: %{partial: boolean, nodes: map}
   def gather(name, fun, args \\ []) do
     nodes = nodes(name)
     timeout = Registry.config(name).overview.timeout_ms
@@ -323,6 +351,7 @@ defmodule Atanor.Overview do
   end
 
   @doc "Calls `fun` on one node."
+  @spec call_node(atom, node, atom, list) :: {:ok, term} | {:error, term}
   def call_node(name, node, fun, args) do
     {:ok, :erpc.call(node, __MODULE__, fun, [name | args], Registry.config(name).overview.timeout_ms)}
   catch

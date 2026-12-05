@@ -25,13 +25,13 @@ defmodule Atanor.Test.ChannelWorker do
   @impl true
   def handle_ws_local({:text, "cur " <> rest}, _state, env) do
     [room, body] = String.split(rest, " ", parts: 2)
-    Env.publish(env, {"rooms", room}, {:text, "#{node()}|#{body}"})
+    _ = Env.publish(env, {"rooms", room}, {:text, "#{node()}|#{body}"})
     :drop
   end
 
   def handle_ws_local({:text, "probe"}, _state, env) do
     result = Env.query(env, {"rooms", "probe"}, "SELECT 1")
-    Env.publish(env, {"rooms", "probe"}, {:text, inspect(result)})
+    _ = Env.publish(env, {"rooms", "probe"}, {:text, inspect(result)})
     :drop
   end
 

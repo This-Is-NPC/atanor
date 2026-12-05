@@ -8,6 +8,7 @@ defmodule Atanor.Jobs.Drain do
   use GenServer
 
   alias Atanor.{Jobs, Registry}
+  alias Atanor.Jobs.Slots
 
   @spec child_spec(Atanor.Config.t()) :: Supervisor.child_spec()
   def child_spec(config) do
@@ -38,7 +39,7 @@ defmodule Atanor.Jobs.Drain do
   def run(config) do
     # A job that finishes now must not start the next one of its cell.
     try do
-      Atanor.Jobs.Slots.close(config.name)
+      Slots.close(config.name)
     catch
       _, _ -> :ok
     end
@@ -89,7 +90,8 @@ defmodule Atanor.Jobs.Drain do
   end
 
   defp running(instance) do
-    Registry.config(instance) && Jobs.stats(instance).running
+    _ = Registry.config(instance)
+    Jobs.stats(instance).running
   rescue
     _ -> 0
   catch

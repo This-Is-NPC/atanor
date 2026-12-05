@@ -10,7 +10,7 @@ defmodule Atanor.Detector.Phi do
   # Largest standardized distance the logistic approximation of the normal tail is evaluated at.
   @min_y -10.0
 
-  defstruct [:size, :last, :seen, intervals: :queue.new(), count: 0, sum: 0, sum_sq: 0]
+  defstruct [:size, :last, :seen, :intervals, count: 0, sum: 0, sum_sq: 0]
 
   @type t :: %__MODULE__{}
 
@@ -18,7 +18,10 @@ defmodule Atanor.Detector.Phi do
   @spec new(integer, pos_integer, pos_integer, number) :: t
   def new(now, interval, size, spread_ratio) do
     spread = round(interval * spread_ratio)
-    %__MODULE__{size: size, last: now, seen: now} |> add(interval - spread) |> add(interval + spread)
+
+    %__MODULE__{size: size, last: now, seen: now, intervals: :queue.new()}
+    |> add(interval - spread)
+    |> add(interval + spread)
   end
 
   @doc "Records a heartbeat that arrived at `now`."
@@ -39,7 +42,7 @@ defmodule Atanor.Detector.Phi do
 
   @doc "Microseconds since the last heartbeat."
   @spec elapsed(t, integer) :: integer
-  def elapsed(%__MODULE__{last: last}, now), do: max(now - last, 0)
+  def elapsed(%__MODULE__{last: last}, now) when is_integer(last) and is_integer(now), do: max(now - last, 0)
 
   @doc """
   Phi at `now`, from the time since the last heartbeat or sign of life (`seen/2`). `min_std` bounds the deviation from below (a very regular

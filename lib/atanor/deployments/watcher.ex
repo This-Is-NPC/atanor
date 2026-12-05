@@ -27,14 +27,17 @@ defmodule Atanor.Deployments.Watcher do
 
   @scope Atanor.PG
 
+  @spec child_spec(Atanor.Config.t()) :: Supervisor.child_spec()
   def child_spec(config) do
     %{id: __MODULE__, start: {GenServer, :start_link, [__MODULE__, config, [name: server(config.name)]]}}
   end
 
   @doc false
+  @spec status(atom) :: map
   def status(name), do: GenServer.call(server(name), :status)
 
   @doc false
+  @spec sync(atom) :: :ok
   def sync(name), do: GenServer.call(server(name), :sync, :infinity)
 
   @doc "Tells the nodes sharing the instance's store that `worker`'s head changed."
@@ -163,7 +166,7 @@ defmodule Atanor.Deployments.Watcher do
   end
 
   defp apply_head(state, worker, etag, %Head{active: nil}) do
-    Workers.deactivate(state.name, worker)
+    _ = Workers.deactivate(state.name, worker)
     record(state, worker, etag, %{head: nil, applied: nil, error: nil})
   end
 
@@ -233,14 +236,15 @@ defmodule Atanor.Deployments.Watcher do
 
   defp package(state, id) do
     case state.cache do
-      %{^id => package} ->
-        {:ok, package, state}
+      %{^id => package} -> {:ok, package, state}
+      _ -> fetch_and_cache(state, id)
+    end
+  end
 
-      _ ->
-        case Deployments.fetch_package(state.name, id) do
-          {:ok, %Package{} = package} -> {:ok, package, %{state | cache: Map.put(state.cache, id, package)}}
-          {:error, reason} -> if permanent?(reason), do: {:error, reason}, else: {:retry, reason}
-        end
+  defp fetch_and_cache(state, id) do
+    case Deployments.fetch_package(state.name, id) do
+      {:ok, %Package{} = package} -> {:ok, package, %{state | cache: Map.put(state.cache, id, package)}}
+      {:error, reason} -> if permanent?(reason), do: {:error, reason}, else: {:retry, reason}
     end
   end
 

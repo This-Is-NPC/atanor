@@ -13,6 +13,7 @@ defmodule Atanor.LazyRestoreLog do
   end
 
   @doc false
+  @spec handle([atom], map, map, atom) :: :ok | nil
   def handle(_event, measurements, meta, name) do
     ms = System.convert_time_unit(Map.get(measurements, :duration, 0), :native, :millisecond)
 

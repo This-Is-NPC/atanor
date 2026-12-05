@@ -1,12 +1,14 @@
 defmodule Atanor.StoreLog do
   @moduledoc false
-  # Logs what Alambique's and Finch's telemetry say about the store, so an open breaker leaves its cause in the node log:
+  # Logs what Alambique's and Finch's telemetry say about the store, so an open breaker leaves its cause in the log:
   # the breaker opening and closing, the store errors of the requests that reached it (a request refused by an open
   # breaker is `:store_unavailable` and is not logged again), each store failure with its reason and whether the breaker
   # counted it, the HTTP requests that failed (the transport error the
   # breaker counts) and those that took over `@slow_ms`.
 
   require Logger
+
+  alias Alambique.Store.Breaker
 
   @id "atanor-store-log"
   @slow_ms 1_000
@@ -38,6 +40,7 @@ defmodule Atanor.StoreLog do
   end
 
   @doc false
+  @spec handle([atom], map, map, term) :: :ok | nil
   def handle([:alambique, :store, :breaker, :open], %{cooldown_ms: cooldown}, meta, _) do
     Logger.warning(
       "atanor: #{breaker(meta)} open for #{cooldown} ms (#{inspect(meta.reason)}): #{meta.location}" <>
@@ -143,7 +146,7 @@ defmodule Atanor.StoreLog do
   defp message(error), do: inspect(error, limit: 8)
 
   defp store_error(what, reason) do
-    if Alambique.Store.Breaker.classify(reason) != :store_unavailable do
+    if Breaker.classify(reason) != :store_unavailable do
       Logger.warning("atanor: store error: #{what}: #{inspect(reason, limit: 8, printable_limit: 200)}")
     end
   end

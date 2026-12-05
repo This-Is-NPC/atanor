@@ -181,7 +181,7 @@ defmodule Atanor.Sweeps.Undo do
       Breadcrumb.wrap(instance, meta, fn ->
         File.mkdir_p!(root)
         Restore.remove_abandoned(root, config.sweeps.undo_stale_ms)
-        File.rm_rf!(dir)
+        _ = File.rm_rf!(dir)
         File.mkdir_p!(dir)
         finish(instance, config, record, report(instance, config, op, record, dir, rewound))
       end)
@@ -218,20 +218,15 @@ defmodule Atanor.Sweeps.Undo do
   end
 
   defp run_cells(instance, config, op, cells, dir, {offset, rewound}) do
+    ctx = {instance, config, op["id"], dir, rewound}
+
     cells
     |> Enum.with_index(offset)
     |> then(
       &Task.Supervisor.async_stream_nolink(
         Atanor.Tasks.name(instance),
         &1,
-        fn {address, index} ->
-          files = {Path.join(dir, "#{index}-before.db"), Path.join(dir, "#{index}-latest.db")}
-
-          case Map.fetch(rewound, elem(address, 0) <> "." <> elem(address, 1)) do
-            {:ok, entry} -> entry
-            :error -> Cell.run(instance, config, address, op["id"], files)
-          end
-        end,
+        fn item -> run_cell(ctx, item) end,
         max_concurrency: config.sweeps.undo_concurrency,
         timeout: 2 * config.sweeps.undo_timeout_ms,
         on_timeout: :kill_task,
@@ -239,12 +234,21 @@ defmodule Atanor.Sweeps.Undo do
         ordered: true
       )
     )
-    |> Enum.flat_map(fn
-      {:ok, :no_position} -> []
-      {:ok, entry} -> [entry]
-      {:exit, {{{namespace, key}, _index}, reason}} -> [failed(namespace <> "." <> key, reason)]
-    end)
+    |> Enum.flat_map(&collect_cell_result/1)
   end
+
+  defp run_cell({instance, config, op_id, dir, rewound}, {address, index}) do
+    files = {Path.join(dir, "#{index}-before.db"), Path.join(dir, "#{index}-latest.db")}
+
+    case Map.fetch(rewound, elem(address, 0) <> "." <> elem(address, 1)) do
+      {:ok, entry} -> entry
+      :error -> Cell.run(instance, config, address, op_id, files)
+    end
+  end
+
+  defp collect_cell_result({:ok, :no_position}), do: []
+  defp collect_cell_result({:ok, entry}), do: [entry]
+  defp collect_cell_result({:exit, {{{namespace, key}, _index}, reason}}), do: [failed(namespace <> "." <> key, reason)]
 
   defp failed(id, reason) do
     stage = if reason == :timeout, do: "timeout", else: "task"
@@ -340,7 +344,7 @@ defmodule Atanor.Sweeps.Undo do
 
   defp ledger(record, instance, config) do
     record = %{record | "updated_at_ms" => Alarms.now(config), "summary" => apply_summary(record)}
-    store(instance, record)
+    _ = store(instance, record)
     record
   end
 
@@ -374,7 +378,7 @@ defmodule Atanor.Sweeps.Undo do
     now = Alarms.now(config)
 
     if now - acc.beat >= div(config.sweeps.undo_stale_ms, 4) do
-      store(instance, %{record | "updated_at_ms" => now, "summary" => summary(acc)})
+      _ = store(instance, %{record | "updated_at_ms" => now, "summary" => summary(acc)})
       %{acc | beat: now}
     else
       acc

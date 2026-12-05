@@ -79,24 +79,32 @@ defmodule Atanor.Package do
     limits = Map.merge(@limits, Map.new(opts))
 
     with {:ok, entries} <- decode(bytes),
-         {:ok, json} <- fetch(entries, @manifest_file),
-         :ok <- check_size(json, :manifest_too_large, limits.max_manifest_bytes),
-         {:ok, map} <- decode_json(json),
-         {:ok, manifest} <- manifest(map, json),
+         {:ok, manifest} <- parse_manifest(entries, limits.max_manifest_bytes),
          {:ok, md5, component} <- code(manifest, entries),
          :ok <- check_size(component || "", :component_too_large, limits.max_component_bytes) do
-      {:ok,
-       %__MODULE__{
-         id: :sha256 |> :crypto.hash(bytes) |> Base.encode16(case: :lower),
-         bytes: bytes,
-         manifest: manifest,
-         md5: md5,
-         component: component
-       }}
+      {:ok, build_package(bytes, manifest, md5, component)}
     end
   end
 
   def parse(_, _opts), do: invalid(:not_binary)
+
+  defp parse_manifest(entries, max_bytes) do
+    with {:ok, json} <- fetch(entries, @manifest_file),
+         :ok <- check_size(json, :manifest_too_large, max_bytes),
+         {:ok, map} <- decode_json(json) do
+      manifest(map, json)
+    end
+  end
+
+  defp build_package(bytes, manifest, md5, component) do
+    %__MODULE__{
+      id: :sha256 |> :crypto.hash(bytes) |> Base.encode16(case: :lower),
+      bytes: bytes,
+      manifest: manifest,
+      md5: md5,
+      component: component
+    }
+  end
 
   defp check_size(data, reason, max),
     do: if(byte_size(data) <= max, do: :ok, else: invalid({reason, byte_size(data)}))

@@ -22,7 +22,7 @@ defmodule Atanor.CLI.Config do
   defp blank(value) when value in [nil, ""], do: nil
   defp blank(value), do: value
 
-  @doc "All profiles, as a map of name to `%{\"url\" => ..., \"token\" => ...}`; none when there is no file."
+  @doc ~s(All profiles, as a map of name to `%{"url" => ..., "token" => ...}`; none when there is no file.)
   @spec profiles(Path.t()) :: {:ok, map} | {:error, String.t()}
   def profiles(path) do
     case File.read(path) do
@@ -68,7 +68,7 @@ defmodule Atanor.CLI.Config do
       :ok
     else
       {:error, reason} ->
-        File.rm(tmp)
+        _ = File.rm(tmp)
         {:error, "cannot write #{path}: #{:file.format_error(reason)}"}
     end
   end

@@ -97,8 +97,8 @@ defmodule Atanor.Wasm do
 
   require Logger
 
-  alias Atanor.Wasm.{Cache, Host, Native}
   alias Atanor.{Deployment, Env, Manifest, Package, Request, Response}
+  alias Atanor.Wasm.{Cache, Host, Native}
 
   @defaults [
     queue_wait_ms: 1_000,
@@ -181,6 +181,7 @@ defmodule Atanor.Wasm do
   @doc false
   # A guest that waits holds a store, an instance with its memory and a stack, and a call its request: 2 MiB
   # covers both (about 0.7 MiB measured for a small guest, design §14.2).
+  @spec waiting_bytes() :: pos_integer
   def waiting_bytes, do: 2 * 1_048_576
 
   @doc false
@@ -221,7 +222,7 @@ defmodule Atanor.Wasm do
       |> Keyword.put_new(:worker_queue, max(config[:queue] - div(config[:queue], 4), 1))
 
     settings = Map.new(Keyword.merge(@defaults, config))
-    validate!(settings)
+    _ = validate!(settings)
     settings
   end
 
@@ -360,48 +361,48 @@ defmodule Atanor.Wasm do
   # instance, with the results the native callbacks return. The caller answers
   # the host calls, so `attach` finds the socket in `env`.
   @spec execute(Env.t(), Atanor.Dispatch.call()) :: {:ok, term} | {:error, term}
-  def execute(%Env{deployment: deployment} = env, call) do
-    case call do
-      {:alarm, {namespace, key}, payload} ->
-        with {:ok, nil} <- run(deployment, env, {:alarm, namespace, key, payload}), do: {:ok, :ok}
+  def execute(%Env{deployment: deployment} = env, {:alarm, {namespace, key}, payload}) do
+    with {:ok, nil} <- run(deployment, env, {:alarm, namespace, key, payload}), do: {:ok, :ok}
+  end
 
-      {:job, job} ->
-        with {:ok, nil} <-
-               run(
-                 deployment,
-                 env,
-                 {:job, elem(job.cell, 0), elem(job.cell, 1), job.id, job.idempotency_key || job.id, job.kind,
-                  job.payload, job.attempt}
-               ),
-             do: {:ok, :ok}
+  def execute(%Env{deployment: deployment} = env, {:job, job}) do
+    call =
+      {:job, elem(job.cell, 0), elem(job.cell, 1), job.id, job.idempotency_key || job.id, job.kind, job.payload,
+       job.attempt}
 
-      {:ws_init, %Request{} = r} ->
-        socket = Base.url_encode64(:crypto.strong_rand_bytes(12), padding: false)
+    with {:ok, nil} <- run(deployment, env, call), do: {:ok, :ok}
+  end
 
-        case run(deployment, env, {:ws_open, socket, r.method, r.path, r.query, r.headers}) do
-          {:ok, :accept} -> {:ok, {:ok, socket}}
-          {:ok, {:reject, response}} -> reject(deployment, response)
-          {:error, _} = error -> error
-        end
+  def execute(%Env{deployment: deployment} = env, {:ws_init, %Request{} = r}) do
+    socket = Base.url_encode64(:crypto.strong_rand_bytes(12), padding: false)
 
-      {:ws_in, {:cell_message, message}, socket} when not is_binary(message) ->
-        # Cell messages reach a guest as bytes; other terms are for native workers.
-        {:ok, {:ok, socket}}
-
-      {:ws_in, message, socket} ->
-        {kind, data} = incoming(message)
-
-        case run(deployment, env, {:ws_message, socket, kind, data}) do
-          {:ok, {frames, close?}} -> {:ok, reply(frames, close?, socket)}
-          {:error, _} = error -> error
-        end
-
-      {:ws_local, {kind, data}, socket} ->
-        run(deployment, env, {:ws_local, socket, kind, data})
-
-      {:ws_close, socket} ->
-        with {:ok, nil} <- run(deployment, env, {:ws_close, socket}), do: {:ok, :ok}
+    case run(deployment, env, {:ws_open, socket, r.method, r.path, r.query, r.headers}) do
+      {:ok, :accept} -> {:ok, {:ok, socket}}
+      {:ok, {:reject, response}} -> reject(deployment, response)
+      {:error, _} = error -> error
     end
+  end
+
+  def execute(%Env{}, {:ws_in, {:cell_message, message}, socket}) when not is_binary(message) do
+    # Cell messages reach a guest as bytes; other terms are for native workers.
+    {:ok, {:ok, socket}}
+  end
+
+  def execute(%Env{deployment: deployment} = env, {:ws_in, message, socket}) do
+    {kind, data} = incoming(message)
+
+    case run(deployment, env, {:ws_message, socket, kind, data}) do
+      {:ok, {frames, close?}} -> {:ok, reply(frames, close?, socket)}
+      {:error, _} = error -> error
+    end
+  end
+
+  def execute(%Env{deployment: deployment} = env, {:ws_local, {kind, data}, socket}) do
+    run(deployment, env, {:ws_local, socket, kind, data})
+  end
+
+  def execute(%Env{deployment: deployment} = env, {:ws_close, socket}) do
+    with {:ok, nil} <- run(deployment, env, {:ws_close, socket}), do: {:ok, :ok}
   end
 
   defp incoming({:cell_message, data}), do: {:cell, data}
@@ -461,6 +462,7 @@ defmodule Atanor.Wasm do
   defp bound_queue_wait(limits, _env), do: limits
 
   @doc false
+  @spec limits(Manifest.t(), map) :: map
   def limits(manifest, settings) do
     %{
       timeout_ms: min(Map.get(manifest.limits, :timeout_ms, settings.timeout_ms), settings.max_timeout_ms),
@@ -514,6 +516,7 @@ defmodule Atanor.Wasm do
   @doc false
   # Guest text for one log line: control characters (C0, DEL, C1) and line separators are escaped, so the
   # guest cannot forge lines or terminal sequences; printable UTF-8 stays as it is.
+  @spec printable(String.t()) :: String.t()
   def printable(text) do
     text
     |> String.replace_invalid()

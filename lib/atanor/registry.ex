@@ -16,6 +16,7 @@ defmodule Atanor.Registry do
   # Public table written by any process; emptied when it reaches its limit.
   @shared [:pinned, :verified, :fence, :holds, :unknown_tokens, :takeover_throttle, :attempts]
 
+  @spec child_spec(Config.t()) :: Supervisor.child_spec()
   def child_spec(%Config{} = config) do
     %{id: __MODULE__, start: {GenServer, :start_link, [__MODULE__, config, [name: server(config.name)]]}}
   end
@@ -50,6 +51,7 @@ defmodule Atanor.Registry do
   end
 
   @doc "Name of the Bandit listener process of the instance."
+  @spec http_listener(atom) :: atom
   def http_listener(name), do: Module.concat(name, HTTP)
 
   @doc "The active deployment of a worker."
@@ -139,11 +141,15 @@ defmodule Atanor.Registry do
         n
 
       [] ->
-        # A namespace of an active worker without partitions has no entry; the pinned ones count only without it.
-        if :ets.member(tables.namespaces, ns),
-          do: nil,
-          else: Enum.find_value(:ets.tab2list(tables.pinned), fn {_, d} -> d.manifest.partitions[ns] end)
+        pinned_partitions(tables, ns)
     end
+  end
+
+  # A namespace of an active worker without partitions has no entry; the pinned ones count only without it.
+  defp pinned_partitions(tables, ns) do
+    if :ets.member(tables.namespaces, ns),
+      do: nil,
+      else: Enum.find_value(:ets.tab2list(tables.pinned), fn {_, d} -> d.manifest.partitions[ns] end)
   end
 
   defp pinned_namespace(pinned, ns) do
@@ -252,7 +258,7 @@ defmodule Atanor.Registry do
 
   @doc "Stores a lease entry of `Atanor.Fence`, keeping at most `limit` cells, and returns it."
   @spec fence_put(atom, pos_integer, tuple) :: tuple
-  def fence_put(name, limit, entry) do
+  def fence_put(name, limit, entry) when is_tuple(entry) do
     insert(tables(name).fence, limit, entry)
     entry
   end
@@ -268,8 +274,14 @@ defmodule Atanor.Registry do
   Records a lease read of cell `id`. Within an epoch the expiry only grows and a loss stays; a higher epoch
   replaces the entry and a lower one is ignored. A late write that lowers an expiry is safe: it is a bound.
   """
-  @spec fence_merge(atom, pos_integer, String.t(), :owned | :lost, non_neg_integer, integer | nil, integer) :: true
-  def fence_merge(name, limit, id, status, epoch, deadline, read_at) do
+  @spec fence_merge(
+          atom,
+          pos_integer,
+          String.t(),
+          {:owned | :lost, non_neg_integer, integer | nil},
+          integer
+        ) :: true
+  def fence_merge(name, limit, id, {status, epoch, deadline}, read_at) do
     entry =
       case fence_entry(name, id) do
         {_, _, old, _, _} when old > epoch -> nil
@@ -318,6 +330,7 @@ defmodule Atanor.Registry do
   # Other processes write the table meanwhile, so the objects are selected and deleted one by one: a walk with
   # `:ets.next/2` raises when its key has gone.
   @doc false
+  @spec evict(:ets.table(), pos_integer) :: :ok
   def evict(table, count) do
     case :ets.select(table, [{:"$1", [], [:"$1"]}], count) do
       {objects, _continuation} -> Enum.each(objects, &:ets.delete_object(table, &1))
@@ -393,19 +406,26 @@ defmodule Atanor.Registry do
   defp put_deployment(tables, %Deployment{manifest: manifest} = deployment) do
     with {:ok, previous} <- validate(tables, deployment) do
       keys = route_keys(deployment)
-      for key <- keys, do: :ets.insert(tables.routes, {key, deployment})
       listeners = listener_names(deployment)
-      for listener <- listeners, do: :ets.insert(tables.listeners, {listener, deployment})
-      :ets.insert(tables.workers, {manifest.name, deployment})
-      :ets.insert(tables.pins, {manifest.name, deployment.id, manifest.workers})
-
-      if previous do
-        for key <- route_keys(previous) -- keys, do: :ets.delete(tables.routes, key)
-        for listener <- listener_names(previous) -- listeners, do: :ets.delete(tables.listeners, listener)
-      end
-
+      insert_deployment(tables, deployment, manifest, keys, listeners)
+      remove_stale_routes(tables, previous, keys, listeners)
       refresh_namespaces(tables)
     end
+  end
+
+  defp insert_deployment(tables, deployment, manifest, keys, listeners) do
+    for key <- keys, do: :ets.insert(tables.routes, {key, deployment})
+    for listener <- listeners, do: :ets.insert(tables.listeners, {listener, deployment})
+    :ets.insert(tables.workers, {manifest.name, deployment})
+    :ets.insert(tables.pins, {manifest.name, deployment.id, manifest.workers})
+  end
+
+  defp remove_stale_routes(_tables, nil, _keys, _listeners), do: :ok
+
+  defp remove_stale_routes(tables, previous, keys, listeners) do
+    for key <- route_keys(previous) -- keys, do: :ets.delete(tables.routes, key)
+    for listener <- listener_names(previous) -- listeners, do: :ets.delete(tables.listeners, listener)
+    :ok
   end
 
   defp check_namespaces(manifest, previous, others) do
@@ -434,28 +454,30 @@ defmodule Atanor.Registry do
   end
 
   defp check_routes_approved(config, manifest) do
-    Enum.find_value(manifest.routes, :ok, fn
-      {:http, host, _path} ->
-        allowed? =
-          config.hosts == nil or Enum.any?(Map.get(config.hosts, manifest.name, []), &Manifest.host_covered?(&1, host))
+    Enum.find_value(manifest.routes, :ok, &check_route_approved(&1, config, manifest))
+  end
 
-        if allowed?, do: nil, else: {:error, {:host_not_allowed, host, manifest.name}}
+  defp check_route_approved({:http, host, _path}, config, manifest) do
+    allowed? =
+      config.hosts == nil or Enum.any?(Map.get(config.hosts, manifest.name, []), &Manifest.host_covered?(&1, host))
 
-      {:tcp, listener, protocol} ->
-        case Map.get(config.listeners, listener) do
-          nil ->
-            {:error, {:listener_not_configured, listener}}
+    if allowed?, do: nil, else: {:error, {:host_not_allowed, host, manifest.name}}
+  end
 
-          %{protocol: configured} when configured != protocol ->
-            {:error, {:listener_protocol_mismatch, listener, protocol, configured}}
+  defp check_route_approved({:tcp, listener, protocol}, config, manifest) do
+    case Map.get(config.listeners, listener) do
+      nil ->
+        {:error, {:listener_not_configured, listener}}
 
-          %{workers: workers} when is_list(workers) ->
-            if manifest.name in workers, do: nil, else: {:error, {:listener_not_allowed, listener, manifest.name}}
+      %{protocol: configured} when configured != protocol ->
+        {:error, {:listener_protocol_mismatch, listener, protocol, configured}}
 
-          _ ->
-            nil
-        end
-    end)
+      %{workers: workers} when is_list(workers) ->
+        if manifest.name in workers, do: nil, else: {:error, {:listener_not_allowed, listener, manifest.name}}
+
+      _ ->
+        nil
+    end
   end
 
   # The operator's ceiling on what a worker may grant itself in `http.allow`.
@@ -511,26 +533,31 @@ defmodule Atanor.Registry do
   defp listener_names(deployment), do: for({:tcp, listener, _protocol} <- deployment.manifest.routes, do: listener)
 
   defp refresh_namespaces(tables) do
-    current =
-      for {_, d} <- :ets.tab2list(tables.workers), {ns, migrations} <- d.manifest.cells, into: %{}, do: {ns, migrations}
-
+    workers = :ets.tab2list(tables.workers)
     previous = Map.new(:ets.tab2list(tables.namespaces))
-    for {ns, migrations} <- current, do: :ets.insert(tables.namespaces, {ns, migrations})
-    for {ns, _} <- previous, not is_map_key(current, ns), do: :ets.delete(tables.namespaces, ns)
+    current = sync_namespaces(tables.namespaces, workers, previous)
+    sync_partitions(tables.partitions, workers)
+    {:ok, updated_namespaces(current, previous)}
+  end
 
-    partitions = for {_, d} <- :ets.tab2list(tables.workers), {ns, n} <- d.manifest.partitions, into: %{}, do: {ns, n}
-    :ets.insert(tables.partitions, Map.to_list(partitions))
+  defp sync_namespaces(table, workers, previous) do
+    current = for {_, d} <- workers, {ns, migrations} <- d.manifest.cells, into: %{}, do: {ns, migrations}
+    for {ns, migrations} <- current, do: :ets.insert(table, {ns, migrations})
+    for {ns, _} <- previous, not is_map_key(current, ns), do: :ets.delete(table, ns)
+    current
+  end
 
-    for {ns, _} <- :ets.tab2list(tables.partitions),
-        not is_map_key(partitions, ns),
-        do: :ets.delete(tables.partitions, ns)
+  defp sync_partitions(table, workers) do
+    partitions = for {_, d} <- workers, {ns, n} <- d.manifest.partitions, into: %{}, do: {ns, n}
+    :ets.insert(table, Map.to_list(partitions))
+    for {ns, _} <- :ets.tab2list(table), not is_map_key(partitions, ns), do: :ets.delete(table, ns)
+    :ok
+  end
 
-    {:ok,
-     for(
-       {ns, migrations} <- current,
-       length(migrations) > length(Map.get(previous, ns, [])) or not is_map_key(previous, ns),
-       do: ns
-     )}
+  defp updated_namespaces(current, previous) do
+    for {ns, migrations} <- current,
+        length(migrations) > length(Map.get(previous, ns, [])) or not is_map_key(previous, ns),
+        do: ns
   end
 
   defp match_path(routes, host, prefixes) do

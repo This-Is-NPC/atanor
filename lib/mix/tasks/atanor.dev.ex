@@ -39,10 +39,26 @@ defmodule Mix.Tasks.Atanor.Dev do
   """
   use Mix.Task
 
+  alias Atanor.Dev.SeaweedFS
+
   @requirements ["app.start"]
 
   @impl true
   def run(args) do
+    opts = parse_opts!(args)
+    _ = connect(opts)
+    start_opts = build_start_opts(opts)
+
+    case Atanor.Dev.start(start_opts) do
+      {:ok, _} -> :ok
+      {:error, reason} -> Mix.raise("could not start the node: #{inspect(reason)}")
+    end
+
+    _ = print_startup(start_opts)
+    Process.sleep(:infinity)
+  end
+
+  defp parse_opts!(args) do
     {opts, _} =
       OptionParser.parse!(args,
         strict: [
@@ -62,13 +78,14 @@ defmodule Mix.Tasks.Atanor.Dev do
         ]
       )
 
+    opts
+  end
+
+  defp build_start_opts(opts) do
     store = store!(opts[:store])
     port = opts[:port] || 4000
     data_dir = opts[:data_dir] || temp_dir(port)
-
     workers = opts |> manifest_paths() |> Enum.map(&read_manifest!/1)
-
-    connect(opts)
 
     start_opts = [
       port: port,
@@ -78,29 +95,24 @@ defmodule Mix.Tasks.Atanor.Dev do
       store: store,
       workers: workers,
       listeners: listeners(opts),
-      bucket: opts[:bucket] || Atanor.Dev.SeaweedFS.dev_bucket()
+      bucket: opts[:bucket] || SeaweedFS.dev_bucket()
     ]
 
     start_opts = if opts[:prefix], do: [prefix: opts[:prefix]] ++ start_opts, else: start_opts
 
     # Nodes that share the bucket find each other (design §8.16); the memory store is private to a VM.
-    start_opts =
-      if Node.alive?() and store == :seaweedfs do
-        start_opts ++ [alambique: [registry: [advertise: Atom.to_string(node()), ttl_ms: 6_000, renew_ms: 1_000]]]
-      else
-        start_opts
-      end
-
-    case Atanor.Dev.start(start_opts) do
-      {:ok, _} -> :ok
-      {:error, reason} -> Mix.raise("could not start the node: #{inspect(reason)}")
+    if Node.alive?() and store == :seaweedfs do
+      start_opts ++ [alambique: [registry: [advertise: Atom.to_string(node()), ttl_ms: 6_000, renew_ms: 1_000]]]
+    else
+      start_opts
     end
+  end
 
+  defp print_startup(start_opts) do
     for {worker, %{error: error}} when error != nil <- Atanor.Deployments.status(Atanor),
         do: Mix.shell().error("worker #{worker} not applied: #{inspect(error)}")
 
-    url = "http://127.0.0.1:#{Atanor.port()}"
-    Mix.shell().info("Atanor listening on #{url}")
+    Mix.shell().info("Atanor listening on http://127.0.0.1:#{Atanor.port()}")
 
     for {host, path, worker} <- Atanor.Registry.routes(Atanor), do: Mix.shell().info("  #{host}#{path} -> #{worker}")
 
@@ -111,8 +123,6 @@ defmodule Mix.Tasks.Atanor.Dev do
       {:ok, deployment} = Atanor.Registry.listener(Atanor, name)
       Mix.shell().info("  tcp #{name} on 127.0.0.1:#{port} -> #{Atanor.Deployment.worker(deployment)}")
     end
-
-    Process.sleep(:infinity)
   end
 
   defp admin(opts) do
@@ -197,7 +207,7 @@ defmodule Mix.Tasks.Atanor.Dev do
   # their local files must not be reused.
   defp temp_dir(port) do
     dir = Path.join(System.tmp_dir!(), "atanor-dev-#{port}")
-    File.rm_rf!(dir)
+    _ = File.rm_rf!(dir)
     dir
   end
 end

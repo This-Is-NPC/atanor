@@ -26,6 +26,7 @@ defmodule Atanor.Channels do
   @type frame :: {:text | :binary, binary}
 
   @doc false
+  @spec start_link(term) :: GenServer.on_start()
   def start_link(_), do: GenServer.start_link(__MODULE__, nil, name: __MODULE__)
 
   @doc """
@@ -126,11 +127,13 @@ defmodule Atanor.Channels do
   end
 
   @doc false
+  @spec group(atom, Cell.address()) :: tuple
   def group(instance, {ns, key}), do: {__MODULE__, Registry.config(instance).prefix, ns, key}
 
   @doc false
   # A call to the socket's own node, bounded by `:sockets`' `:attach_timeout_ms`.
   # `{:error, :node_unreachable}` when the node does not answer.
+  @spec remote(atom, node, module, atom, list) :: term
   def remote(instance, node, module, fun, args) do
     timeout = Registry.config(instance).sockets.attach_timeout_ms
 
@@ -150,21 +153,14 @@ defmodule Atanor.Channels do
   def handle_call({:join, pid, group, id, limits}, _from, state) do
     {monitor, joined} = Map.get(state.pids, pid, {nil, %{}})
 
-    cond do
-      is_map_key(joined, group) ->
+    case join_check(state, joined, group, limits) do
+      :update ->
         {:reply, :ok, put_in(state.pids[pid], {monitor, Map.put(joined, group, id)})}
 
-      count(joined, true) >= limits.max_subscriptions ->
-        {:reply, rejected(:too_many_subscriptions, cell_of(group)), state}
+      {:reject, reason} ->
+        {:reply, rejected(reason, cell_of(group)), state}
 
-      not is_map_key(state.groups, group) and map_size(state.groups) >= limits.max_channels ->
-        {:reply, rejected(:too_many_channels, cell_of(group)), state}
-
-      not is_map_key(state.groups, group) and
-          Map.get(state.spaces, namespace(group), 0) >= limits.max_channels_per_namespace ->
-        {:reply, rejected(:too_many_channels, cell_of(group)), state}
-
-      true ->
+      :ok ->
         :ok = :pg.join(@scope, group, pid)
         monitor = monitor || Process.monitor(pid)
         state = put_in(state.pids[pid], {monitor, Map.put(joined, group, id)})
@@ -210,6 +206,20 @@ defmodule Atanor.Channels do
 
   defp joined_id({_monitor, joined}, group), do: joined[group]
   defp joined_id(nil, _group), do: nil
+
+  defp join_check(state, joined, group, limits) do
+    new_group? = not is_map_key(state.groups, group)
+
+    cond do
+      is_map_key(joined, group) -> :update
+      count(joined, true) >= limits.max_subscriptions -> {:reject, :too_many_subscriptions}
+      new_group? and map_size(state.groups) >= limits.max_channels -> {:reject, :too_many_channels}
+      new_group? and space_count(state, group) >= limits.max_channels_per_namespace -> {:reject, :too_many_channels}
+      true -> :ok
+    end
+  end
+
+  defp space_count(state, group), do: Map.get(state.spaces, namespace(group), 0)
 
   defp leave_group(state, pid, group) do
     case state.pids do

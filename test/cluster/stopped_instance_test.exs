@@ -38,9 +38,20 @@ defmodule Atanor.Cluster.StoppedInstanceTest do
   test "a call forwarded to the node did not run, whatever it is", %{cluster: cluster, cell: cell} do
     {:ok, %{"counter" => %{applied: id}}} = {:ok, Cluster.status(cluster, :n3)}
     call = {:http, %Atanor.Request{method: "POST", path: "/c/" <> cell, body: "1"}}
-    args = [Cluster.instance(cluster), "counter", id, nil, 0, {"log", cell}, call, self(), make_ref()]
 
-    assert {:ok, {:moved, nil}} = Cluster.call(cluster, :n3, Atanor.Dispatch, :remote, args)
+    payload = %{
+      instance: Cluster.instance(cluster),
+      worker: "counter",
+      id: id,
+      socket: nil,
+      depth: 0,
+      cell: {"log", cell},
+      call: call,
+      from: self(),
+      ref: make_ref()
+    }
+
+    assert {:ok, {:moved, nil}} = Cluster.call(cluster, :n3, Atanor.Dispatch, :remote, [payload])
   end
 
   test "a write forwarded to the node is answered unavailable, not with an unknown outcome", %{

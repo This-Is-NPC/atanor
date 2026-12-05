@@ -87,6 +87,7 @@ defmodule Atanor.Admission do
   @deadline {__MODULE__, :deadline}
 
   @doc "The gap, as a fraction of the limit, between the refuse and the resume marks."
+  @spec hysteresis() :: float
   def hysteresis, do: @hysteresis
 
   ## Pure model
@@ -206,7 +207,7 @@ defmodule Atanor.Admission do
   def remaining do
     case Process.get(@deadline) do
       nil -> :infinity
-      deadline -> deadline - System.monotonic_time(:millisecond)
+      deadline when is_integer(deadline) -> deadline - System.monotonic_time(:millisecond)
     end
   end
 
@@ -237,7 +238,7 @@ defmodule Atanor.Admission do
     handle = handle(name)
     key = if is_atom(reason), do: reason, else: :other
     :atomics.add(handle.counters, @refused_unavailable, 1)
-    :ets.update_counter(handle.reasons, key, 1, {key, 0})
+    _ = :ets.update_counter(handle.reasons, key, 1, {key, 0})
     :ok
   end
 
@@ -477,6 +478,7 @@ defmodule Atanor.Admission do
 
   ## Sampler
 
+  @spec start_link(map) :: GenServer.on_start()
   def start_link(config), do: GenServer.start_link(__MODULE__, config)
 
   @impl true

@@ -20,6 +20,8 @@ defmodule Atanor.Config do
   @derive {Inspect, except: [:secrets, :admin, :dashboard, :alambique_opts]}
   @enforce_keys [:name, :alambique, :data_dir, :meta_store, :prefix, :port, :ip, :max_body_bytes]
   @type t :: %__MODULE__{}
+  # Built once per node start and read from ETS; top-level keys mirror the user-facing options.
+  # credo:disable-for-next-line Credo.Check.Warning.StructFieldAmount
   defstruct [
     :name,
     :alambique,

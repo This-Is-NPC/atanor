@@ -19,11 +19,7 @@ defmodule Atanor.CLI.Client do
   """
   @spec request(conn, :get | :post, String.t(), keyword) :: {:ok, map} | {:error, String.t()}
   def request(conn, method, path, opts \\ []) do
-    {body, headers} =
-      case opts[:json] do
-        nil -> {opts[:body], []}
-        json -> {Jason.encode!(json), [{"content-type", "application/json"}]}
-      end
+    {body, headers} = encode_body(opts)
 
     result =
       Req.request(
@@ -39,12 +35,19 @@ defmodule Atanor.CLI.Client do
         connect_options: [timeout: conn.connect_timeout_ms]
       )
 
-    case result do
-      {:ok, %{status: status, body: body}} when status in 200..299 -> decode(body)
-      {:ok, %{status: status, body: body}} -> {:error, failure(status, decode_error(body))}
-      {:error, exception} -> {:error, transport(conn, exception)}
+    handle_response(conn, result)
+  end
+
+  defp encode_body(opts) do
+    case opts[:json] do
+      nil -> {opts[:body], []}
+      json -> {Jason.encode!(json), [{"content-type", "application/json"}]}
     end
   end
+
+  defp handle_response(_conn, {:ok, %{status: status, body: body}}) when status in 200..299, do: decode(body)
+  defp handle_response(_conn, {:ok, %{status: status, body: body}}), do: {:error, failure(status, decode_error(body))}
+  defp handle_response(conn, {:error, exception}), do: {:error, transport(conn, exception)}
 
   defp decode(body) do
     case Jason.decode(body) do
@@ -69,6 +72,7 @@ defmodule Atanor.CLI.Client do
   defp transport(conn, exception), do: "cannot reach #{conn.url}: #{Exception.message(exception)}"
 
   @doc false
+  @spec failure(non_neg_integer(), map()) :: String.t()
   def failure(401, _), do: "the server did not accept the token (it is wrong, expired or revoked); run `atanor login`"
   def failure(403, %{"required" => scope}), do: "forbidden: this token needs the scope #{scope}"
   def failure(403, _), do: "forbidden: this token may not do that"

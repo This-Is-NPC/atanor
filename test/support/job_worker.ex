@@ -163,7 +163,7 @@ defmodule Atanor.Test.JobWorker do
 
   # A cell call that failed, recovered by the handler, which then fails for a reason of its own.
   defp recovered_then_own do
-    fail_call(:no_quorum)
+    _ = fail_call(:no_quorum)
     {:error, :timeout}
   end
 
@@ -222,7 +222,7 @@ defmodule Atanor.Test.JobWorker do
     line = fn what -> File.write!(path, "#{what} #{node()} #{System.os_time(:millisecond)}\n", [:append]) end
 
     line.("start")
-    beats(String.to_integer(ms), line)
+    _ = beats(String.to_integer(ms), line)
     line.("end")
     :ok
   end

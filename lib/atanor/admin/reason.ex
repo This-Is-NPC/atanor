@@ -47,6 +47,7 @@ defmodule Atanor.Admin.Reason do
   }
 
   @doc "Why the node could not answer a cross-node call (`Atanor.Overview.call_node/4`, `gather/3`)."
+  @spec unreachable(term) :: String.t()
   def unreachable(reason) do
     log("node unreachable", reason)
 
@@ -63,18 +64,21 @@ defmodule Atanor.Admin.Reason do
   defp has_atom?(_, _), do: false
 
   @doc "Why an operation could not be started."
+  @spec operation(term) :: String.t()
   def operation(reason) do
     log("operation not started", reason)
     "the operation could not be started; " <> @unknown
   end
 
   @doc "Why bytes are not a valid package, from `{:invalid_package, reason}`."
+  @spec package(term) :: String.t()
   def package(reason) do
     key = if is_tuple(reason), do: elem(reason, 0), else: reason
     Map.get(@packages, key, "the package is invalid")
   end
 
   @doc "The stable code and the text of why a head was not applied, or `{nil, nil}`."
+  @spec applied(term) :: {String.t() | nil, String.t() | nil}
   def applied(nil), do: {nil, nil}
 
   def applied(reason) do

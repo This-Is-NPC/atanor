@@ -97,7 +97,7 @@ defmodule AtanorTestkit.Node do
   def stop(%__MODULE__{} = node) do
     if Process.alive?(node.pid), do: Supervisor.stop(node.pid)
 
-    File.rm_rf!(node.data_dir)
+    _ = File.rm_rf!(node.data_dir)
     :ok
   end
 end

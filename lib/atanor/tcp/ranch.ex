@@ -33,8 +33,11 @@ defmodule Atanor.TCP.Ranch do
 
   require Logger
 
+  @compile {:no_warn_undefined, :ranch}
+
   alias Atanor.{Env, Registry, TCP.TLS}
 
+  @spec start_link(term, module, term) :: {:ok, pid}
   def start_link(ref, transport, %{instance: instance, listener: listener}) do
     case Registry.listener(instance, listener) do
       {:ok, deployment} -> start_connection(ref, transport, instance, listener, deployment)
@@ -49,7 +52,8 @@ defmodule Atanor.TCP.Ranch do
     started = System.monotonic_time()
 
     with {:ok, {module, opts}} <- protocol(deployment, env),
-         {:ok, pid} <- start(module, ref, transport, opts, env, instance, listener) do
+         {:ok, pid} <-
+           start(%{module: module, ref: ref, transport: transport, opts: opts, env: env, listener: listener}) do
       :telemetry.execute([:atanor, :tcp, :connect], %{count: 1}, meta(env, listener))
       watch(pid, meta(env, listener), started)
       {:ok, pid}
@@ -75,8 +79,8 @@ defmodule Atanor.TCP.Ranch do
     kind, reason -> {:error, {:crashed, Atanor.Workers.format_crash(kind, reason, __STACKTRACE__)}}
   end
 
-  defp start(module, ref, transport, opts, env, instance, listener) do
-    opts = with_env(opts, env, listener, tls_options(instance, listener))
+  defp start(%{module: module, ref: ref, transport: transport, opts: opts, env: env, listener: listener}) do
+    opts = with_env(opts, env, listener, tls_options(env.instance, listener))
 
     case module.start_link(ref, transport, opts) do
       {:ok, pid} -> {:ok, pid}
@@ -131,7 +135,7 @@ defmodule Atanor.TCP.Ranch do
   defp close(ref, transport) do
     pid =
       spawn_link(fn ->
-        case apply(:ranch, :handshake, [ref]) do
+        case :ranch.handshake(ref) do
           {:ok, socket} -> transport.close(socket)
           _ -> :ok
         end

@@ -63,7 +63,8 @@ defmodule Atanor.HotCells.Cpu do
   def parse_stat("cpu " <> rest) do
     case rest |> String.split(" ", trim: true) |> Enum.take(8) |> Enum.map(&Integer.parse/1) do
       [{user, _}, {nice, _}, {system, _}, {idle, _}, {iowait, _}, {irq, _}, {softirq, _}, {steal, _}] ->
-        {user + nice + system + irq + softirq + steal, user + nice + system + idle + iowait + irq + softirq + steal}
+        busy = user + nice + system + irq + softirq + steal
+        {busy, busy + idle + iowait}
 
       _ ->
         nil

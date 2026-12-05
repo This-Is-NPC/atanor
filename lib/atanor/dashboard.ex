@@ -13,6 +13,8 @@ defmodule Atanor.Dashboard do
   # Compiled only with the dependencies.
   @compile {:no_warn_undefined, Atanor.Dashboard.Endpoint}
 
+  alias Atanor.Dashboard.Endpoint
+
   @dependencies [
     ~s({:phoenix, "~> 1.8"}),
     ~s({:phoenix_live_view, "~> 1.2"}),
@@ -33,7 +35,7 @@ defmodule Atanor.Dashboard do
   @doc "The port the dashboard listens on."
   @spec port() :: :inet.port_number()
   def port do
-    {:ok, {_ip, port}} = Atanor.Dashboard.Endpoint.server_info(:http)
+    {:ok, {_ip, port}} = Endpoint.server_info(:http)
     port
   end
 end

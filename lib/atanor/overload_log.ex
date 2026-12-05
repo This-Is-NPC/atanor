@@ -15,6 +15,7 @@ defmodule Atanor.OverloadLog do
   end
 
   @doc false
+  @spec handle([atom], map, map, atom) :: :ok
   def handle(_event, _measurements, %{reason: reason}, name) do
     if name, do: Atanor.Admission.overloaded(name, reason)
     :ok

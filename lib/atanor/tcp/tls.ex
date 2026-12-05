@@ -45,7 +45,7 @@ defmodule Atanor.TCP.TLS do
   @key_entries [:RSAPrivateKey, :ECPrivateKey, :DSAPrivateKey, :PrivateKeyInfo]
 
   @curve_oids %{
-    {1, 2, 840, 10045, 3, 1, 7} => :secp256r1,
+    {1, 2, 840, 10_045, 3, 1, 7} => :secp256r1,
     {1, 3, 132, 0, 34} => :secp384r1,
     {1, 3, 132, 0, 35} => :secp521r1
   }
@@ -58,76 +58,12 @@ defmodule Atanor.TCP.TLS do
   @spec build!(String.t(), term) :: map
   def build!(listener, opts) do
     check!(Keyword.keyword?(opts), listener, "must be a keyword list")
-
-    case Keyword.keys(opts) -- @keys do
-      [] -> :ok
-      unknown -> raise ArgumentError, ":listeners entry #{inspect(listener)} tls: unknown options #{inspect(unknown)}"
-    end
-
-    certfile = opts[:certfile]
-    keyfile = opts[:keyfile]
-    cacertfile = opts[:cacertfile]
-    versions = opts[:versions]
-    ciphers = opts[:ciphers]
-    verify = Keyword.get(opts, :verify, @defaults.verify)
-    handshake_timeout_ms = Keyword.get(opts, :handshake_timeout_ms, @defaults.handshake_timeout_ms)
-    reload_ms = Keyword.get(opts, :reload_ms, @defaults.reload_ms)
-    expiry_warn_days = Keyword.get(opts, :expiry_warn_days, @defaults.expiry_warn_days)
-
-    check!(is_binary(certfile) and certfile != "", listener, "tls :certfile is required")
-    check!(is_binary(keyfile) and keyfile != "", listener, "tls :keyfile is required")
-
-    check!(
-      is_nil(cacertfile) or (is_binary(cacertfile) and cacertfile != ""),
-      listener,
-      "tls :cacertfile must be a path"
-    )
-
-    check!(
-      is_nil(versions) or
-        (is_list(versions) and versions != [] and Enum.all?(versions, &(&1 in supported_versions()))),
-      listener,
-      "tls :versions must be a non-empty list of #{inspect(supported_versions())}"
-    )
-
-    check!(
-      is_nil(ciphers) or (is_list(ciphers) and ciphers != [] and Enum.all?(ciphers, &(is_binary(&1) or is_map(&1)))),
-      listener,
-      "tls :ciphers must be a non-empty list of cipher names"
-    )
-
-    check!(verify in [:verify_none, :verify_peer], listener, "tls :verify must be :verify_none or :verify_peer")
-    check!(verify == :verify_none or is_binary(cacertfile), listener, "tls :verify_peer needs :cacertfile")
-    fail_if_no_peer_cert = Keyword.get(opts, :fail_if_no_peer_cert, verify == :verify_peer)
-
-    check!(
-      is_boolean(fail_if_no_peer_cert),
-      listener,
-      "tls :fail_if_no_peer_cert must be true or false"
-    )
-
-    check!(
-      verify == :verify_peer or not Keyword.has_key?(opts, :fail_if_no_peer_cert),
-      listener,
-      "tls :fail_if_no_peer_cert is only valid with :verify_peer"
-    )
-
-    check!(positive_integer?(handshake_timeout_ms), listener, "tls :handshake_timeout_ms must be a positive integer")
-    check!(positive_integer?(reload_ms), listener, "tls :reload_ms must be a positive integer")
-    check!(positive_integer?(expiry_warn_days), listener, "tls :expiry_warn_days must be a positive integer")
-
-    tls = %{
-      certfile: certfile,
-      keyfile: keyfile,
-      cacertfile: cacertfile,
-      versions: versions,
-      ciphers: ciphers,
-      verify: verify,
-      fail_if_no_peer_cert: fail_if_no_peer_cert,
-      handshake_timeout_ms: handshake_timeout_ms,
-      reload_ms: reload_ms,
-      expiry_warn_days: expiry_warn_days
-    }
+    check_unknown_keys!(listener, opts)
+    tls = parse_opts(opts)
+    validate_files!(listener, tls)
+    validate_protocol_opts!(listener, tls)
+    validate_verify_opts!(listener, opts, tls)
+    validate_timeouts!(listener, tls)
 
     case load(tls) do
       {:ok, _material} -> tls
@@ -135,7 +71,87 @@ defmodule Atanor.TCP.TLS do
     end
   end
 
+  defp check_unknown_keys!(listener, opts) do
+    case Keyword.keys(opts) -- @keys do
+      [] -> :ok
+      unknown -> raise ArgumentError, ":listeners entry #{inspect(listener)} tls: unknown options #{inspect(unknown)}"
+    end
+  end
+
+  defp parse_opts(opts) do
+    verify = Keyword.get(opts, :verify, @defaults.verify)
+
+    %{
+      certfile: opts[:certfile],
+      keyfile: opts[:keyfile],
+      cacertfile: opts[:cacertfile],
+      versions: opts[:versions],
+      ciphers: opts[:ciphers],
+      verify: verify,
+      fail_if_no_peer_cert: Keyword.get(opts, :fail_if_no_peer_cert, verify == :verify_peer),
+      handshake_timeout_ms: Keyword.get(opts, :handshake_timeout_ms, @defaults.handshake_timeout_ms),
+      reload_ms: Keyword.get(opts, :reload_ms, @defaults.reload_ms),
+      expiry_warn_days: Keyword.get(opts, :expiry_warn_days, @defaults.expiry_warn_days)
+    }
+  end
+
+  defp validate_files!(listener, tls) do
+    check!(is_binary(tls.certfile) and tls.certfile != "", listener, "tls :certfile is required")
+    check!(is_binary(tls.keyfile) and tls.keyfile != "", listener, "tls :keyfile is required")
+
+    check!(
+      is_nil(tls.cacertfile) or (is_binary(tls.cacertfile) and tls.cacertfile != ""),
+      listener,
+      "tls :cacertfile must be a path"
+    )
+  end
+
+  defp validate_protocol_opts!(listener, tls) do
+    check!(
+      is_nil(tls.versions) or
+        (is_list(tls.versions) and tls.versions != [] and Enum.all?(tls.versions, &(&1 in supported_versions()))),
+      listener,
+      "tls :versions must be a non-empty list of #{inspect(supported_versions())}"
+    )
+
+    check!(
+      is_nil(tls.ciphers) or
+        (is_list(tls.ciphers) and tls.ciphers != [] and Enum.all?(tls.ciphers, &(is_binary(&1) or is_map(&1)))),
+      listener,
+      "tls :ciphers must be a non-empty list of cipher names"
+    )
+  end
+
+  defp validate_verify_opts!(listener, opts, tls) do
+    check!(tls.verify in [:verify_none, :verify_peer], listener, "tls :verify must be :verify_none or :verify_peer")
+    check!(tls.verify == :verify_none or is_binary(tls.cacertfile), listener, "tls :verify_peer needs :cacertfile")
+
+    check!(
+      is_boolean(tls.fail_if_no_peer_cert),
+      listener,
+      "tls :fail_if_no_peer_cert must be true or false"
+    )
+
+    check!(
+      tls.verify == :verify_peer or not Keyword.has_key?(opts, :fail_if_no_peer_cert),
+      listener,
+      "tls :fail_if_no_peer_cert is only valid with :verify_peer"
+    )
+  end
+
+  defp validate_timeouts!(listener, tls) do
+    check!(
+      positive_integer?(tls.handshake_timeout_ms),
+      listener,
+      "tls :handshake_timeout_ms must be a positive integer"
+    )
+
+    check!(positive_integer?(tls.reload_ms), listener, "tls :reload_ms must be a positive integer")
+    check!(positive_integer?(tls.expiry_warn_days), listener, "tls :expiry_warn_days must be a positive integer")
+  end
+
   @doc "Starts the certificate cache of an instance."
+  @spec child_spec(map) :: Supervisor.child_spec()
   def child_spec(config) do
     %{
       id: __MODULE__,
@@ -211,6 +227,7 @@ defmodule Atanor.TCP.TLS do
 
   @doc false
   # The format of a TLS configuration error, for logs and the admin API.
+  @spec format_error(term) :: String.t()
   def format_error({:file, path, reason}), do: "cannot read #{path}: #{:file.format_error(reason)}"
   def format_error({:pem, path}), do: "#{path} is not a valid PEM file"
   def format_error({:no_certificate, path}), do: "#{path} has no certificate"
@@ -242,18 +259,7 @@ defmodule Atanor.TCP.TLS do
     Process.flag(:trap_exit, true)
     table = :ets.new(:atanor_tls, [:set, :protected, read_concurrency: true])
     :persistent_term.put({__MODULE__, config.name}, table)
-
-    entries =
-      for {name, %{tls: tls} = listener} <- config.listeners,
-          tls != nil,
-          into: %{} do
-        signature = signature(tls)
-
-        case load(tls) do
-          {:ok, material} -> {name, build_entry(name, listener.tls_mode, listener.tls, material, signature)}
-          {:error, reason} -> raise ArgumentError, ":listeners entry #{inspect(name)} tls: #{format_error(reason)}"
-        end
-      end
+    entries = load_entries(config.listeners)
 
     # The key stays in the table the handshakes read; the process state (`:sys.get_state/1`, crash
     # reports) holds only what reloads need.
@@ -264,6 +270,17 @@ defmodule Atanor.TCP.TLS do
     end
 
     {:ok, %{config: config, entries: Map.new(entries, fn {name, entry} -> {name, Map.delete(entry, :ssl)} end)}}
+  end
+
+  defp load_entries(listeners) do
+    for {name, %{tls: tls} = listener} <- listeners, tls != nil, into: %{} do
+      signature = signature(tls)
+
+      case load(tls) do
+        {:ok, material} -> {name, build_entry(name, listener.tls_mode, listener.tls, material, signature)}
+        {:error, reason} -> raise ArgumentError, ":listeners entry #{inspect(name)} tls: #{format_error(reason)}"
+      end
+    end
   end
 
   @impl true
@@ -460,54 +477,48 @@ defmodule Atanor.TCP.TLS do
 
   defp certificates(path) do
     with {:ok, entries} <- pem_entries(path) do
-      case for {:Certificate, der, _} <- entries, do: der do
-        [] -> {:error, {:no_certificate, path}}
-        certs -> {:ok, certs}
-      end
+      extract_certificates(entries, path)
     end
   end
 
   defp optional_certificates(nil), do: {:ok, nil}
+  defp optional_certificates(path), do: certificates(path)
 
-  defp optional_certificates(path) do
-    with {:ok, entries} <- pem_entries(path) do
-      case for {:Certificate, der, _} <- entries, do: der do
-        [] -> {:error, {:no_certificate, path}}
-        certs -> {:ok, certs}
-      end
+  defp extract_certificates(entries, path) do
+    case for {:Certificate, der, _} <- entries, do: der do
+      [] -> {:error, {:no_certificate, path}}
+      certs -> {:ok, certs}
     end
   end
 
   defp private_key(path) do
     with {:ok, entries} <- pem_entries(path) do
-      keys = for {type, der, _} = entry <- entries, type in @key_entries, do: {type, der, entry}
+      extract_private_key(entries, path)
+    end
+  end
 
-      case keys do
-        [] ->
-          {:error, {:no_key, path}}
+  defp extract_private_key(entries, path) do
+    keys = for {type, der, _} = entry <- entries, type in @key_entries, do: {type, der, entry}
 
-        [{_type, _der, entry}] ->
-          case entry do
-            {_type, _der, :not_encrypted} -> {:ok, {elem(entry, 0), elem(entry, 1)}}
-            _ -> {:error, {:encrypted_key, path}}
-          end
-
-        _ ->
-          {:error, {:unsupported_key, :multiple}}
-      end
+    case keys do
+      [] -> {:error, {:no_key, path}}
+      [{type, der, {_, _, :not_encrypted}}] -> {:ok, {type, der}}
+      [{_type, _der, _encrypted}] -> {:error, {:encrypted_key, path}}
+      _ -> {:error, {:unsupported_key, :multiple}}
     end
   end
 
   defp pem_entries(path) do
-    with {:ok, pem} <- read_file(path) do
-      try do
-        {:ok, :public_key.pem_decode(pem)}
-      rescue
-        _ -> {:error, {:pem, path}}
-      end
-    else
+    case read_file(path) do
+      {:ok, pem} -> decode_pem(pem, path)
       {:error, reason} -> {:error, {:file, path, reason}}
     end
+  end
+
+  defp decode_pem(pem, path) do
+    {:ok, :public_key.pem_decode(pem)}
+  rescue
+    _ -> {:error, {:pem, path}}
   end
 
   # The public part of the key must equal the certificate's
@@ -529,33 +540,33 @@ defmodule Atanor.TCP.TLS do
   end
 
   defp key_public(entry) do
-    key = :public_key.pem_entry_decode(entry)
-
-    case key do
-      {:RSAPrivateKey, _, modulus, exponent, _, _, _, _, _, _, _} ->
-        {:ok, {:RSAPublicKey, modulus, exponent}}
-
-      {:DSAPrivateKey, _, p, q, g, y, _x} ->
-        {:ok, {:DSAPublicKey, p, q, g, y}}
-
-      {:ECPrivateKey, _version, _private, _params, public} when public != :asn1_NOVALUE ->
-        {:ok, {:ECPoint, public}}
-
-      {:ECPrivateKey, _version, _private, _params, public, _} when public != :asn1_NOVALUE ->
-        {:ok, {:ECPoint, public}}
-
-      {:ECPrivateKey, _version, private, params, _public} ->
-        derive_ec(params, private)
-
-      {:ECPrivateKey, _version, private, params, _public, _} ->
-        derive_ec(params, private)
-
-      other ->
-        # Only the type: the decoded key holds the private numbers.
-        {:error, {:unsupported_key, if(is_tuple(other) and tuple_size(other) > 0, do: elem(other, 0), else: :unknown)}}
-    end
+    entry |> :public_key.pem_entry_decode() |> decode_key_public()
   rescue
     _ -> {:error, :unsupported_key}
+  end
+
+  defp decode_key_public({:RSAPrivateKey, _, modulus, exponent, _, _, _, _, _, _, _}),
+    do: {:ok, {:RSAPublicKey, modulus, exponent}}
+
+  defp decode_key_public({:DSAPrivateKey, _, p, q, g, y, _x}),
+    do: {:ok, {:DSAPublicKey, p, q, g, y}}
+
+  defp decode_key_public({:ECPrivateKey, _version, _private, _params, public}) when public != :asn1_NOVALUE,
+    do: {:ok, {:ECPoint, public}}
+
+  defp decode_key_public({:ECPrivateKey, _version, _private, _params, public, _}) when public != :asn1_NOVALUE,
+    do: {:ok, {:ECPoint, public}}
+
+  defp decode_key_public({:ECPrivateKey, _version, private, params, _public}),
+    do: derive_ec(params, private)
+
+  defp decode_key_public({:ECPrivateKey, _version, private, params, _public, _}),
+    do: derive_ec(params, private)
+
+  defp decode_key_public(other) do
+    # Only the type: the decoded key holds the private numbers.
+    tag = if is_tuple(other) and tuple_size(other) > 0, do: elem(other, 0), else: :unknown
+    {:error, {:unsupported_key, tag}}
   end
 
   defp derive_ec({:namedCurve, {1, 3, 101, 112}}, private), do: eddsa(:ed25519, private)

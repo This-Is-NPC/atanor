@@ -50,7 +50,7 @@ defmodule Atanor.Dispatch do
   or deployment is involved; the jobs runner resolves each job's worker. Used
   by the alarm scheduler for the reserved `@jobs` row (design §15.3).
   """
-  @spec internal(atom, Cell.address(), {:jobs, integer}) :: :ok | {:error, term}
+  @spec internal(atom, Cell.address(), {:jobs, integer | nil}) :: :ok | {:error, term}
   def internal(instance, cell, call) do
     with {:ok, id} <- Cell.id(cell) do
       internal_owned(instance, cell, id, call, Registry.config(instance).routing.attempts)
@@ -68,15 +68,19 @@ defmodule Atanor.Dispatch do
         forward_internal(instance, cell, id, call, owner, attempts)
 
       {:error, {:unavailable, owner, _}} ->
-        case Takeover.recover(instance, id, owner) do
-          {:ok, _} -> internal_retry(instance, cell, id, call, attempts, :takeover)
-          :stale -> internal_retry(instance, cell, id, call, attempts, :stale)
-          :no_quorum -> {:error, {:unavailable, :no_quorum}}
-          {:error, reason} -> Unavailable.error(instance, reason)
-        end
+        recover_internal(instance, cell, id, call, owner, attempts)
 
       error ->
         unavailable(instance, error)
+    end
+  end
+
+  defp recover_internal(instance, cell, id, call, owner, attempts) do
+    case Takeover.recover(instance, id, owner) do
+      {:ok, _} -> internal_retry(instance, cell, id, call, attempts, :takeover)
+      :stale -> internal_retry(instance, cell, id, call, attempts, :stale)
+      :no_quorum -> {:error, {:unavailable, :no_quorum}}
+      {:error, reason} -> Unavailable.error(instance, reason)
     end
   end
 
@@ -113,6 +117,8 @@ defmodule Atanor.Dispatch do
 
   @doc false
   # Runs on the node an internal call was forwarded to.
+  @spec remote_internal(atom, Cell.address(), {:jobs, integer | nil}) ::
+          {:executed, :ok | {:error, term}} | {:moved, node | nil} | {:error, term}
   def remote_internal(instance, cell, call) do
     with {:ok, id} <- Cell.id(cell),
          :ok <- owns(instance, cell),
@@ -178,27 +184,26 @@ defmodule Atanor.Dispatch do
       else: route_call(env, cell, call)
   end
 
+  defp route_call(env, nil, call), do: local(env, nil, call, false)
+  defp route_call(%Env{consistency: c} = env, cell, call) when c != :strong, do: local(env, cell, call, false)
+
   defp route_call(env, cell, call) do
-    cond do
-      cell != nil and env.consistency != :strong ->
-        local(env, cell, call, false)
+    with {:ok, id} <- Cell.id(cell) do
+      if Node.list() != [] do
+        req = %{env: env, cell: cell, id: id, call: call}
+        owned(req, Registry.config(env.instance).routing.attempts, nil)
+      else
+        route_single_node(env, cell, id, call)
+      end
+    end
+  end
 
-      cell != nil and Node.list() != [] ->
-        with {:ok, id} <- Cell.id(cell),
-             do: owned(env, cell, id, call, Registry.config(env.instance).routing.attempts, nil)
-
-      # No peers: run here, unless this node lost the cell without being told (design §8.13).
-      cell != nil ->
-        with {:ok, id} <- Cell.id(cell) do
-          case ownership(env.instance, id) do
-            :owned -> local(env, cell, call, false)
-            {:lost, reason} when reason in [:held_elsewhere, :draining] -> Unavailable.error(env.instance, reason)
-            lost -> if Atanor.Admission.expired?(), do: Cell.queue_timeout(), else: refused(lost)
-          end
-        end
-
-      true ->
-        local(env, cell, call, false)
+  # No peers: run here, unless this node lost the cell without being told (design §8.13).
+  defp route_single_node(env, cell, id, call) do
+    case ownership(env.instance, id) do
+      :owned -> local(env, cell, call, false)
+      {:lost, reason} when reason in [:held_elsewhere, :draining] -> Unavailable.error(env.instance, reason)
+      lost -> if Atanor.Admission.expired?(), do: Cell.queue_timeout(), else: refused(lost)
     end
   end
 
@@ -216,35 +221,36 @@ defmodule Atanor.Dispatch do
 
   # Cluster routing. The first attempt takes the owner from Alambique's hint;
   # the node it names checks that it still owns the cell before it runs
-  # anything (`remote/9`), so a stale hint costs one retry, not a wrong run. A
+  # anything (`remote/1`), so a stale hint costs one retry, not a wrong run. A
   # retry asks the cell's owner, which also corrects the hint. An owner that
   # the detector confirmed down loses the cell to this node (`Takeover`, §8.10).
-  defp owned(env, cell, id, call, attempts, until) do
-    case owner(env, cell, id, attempts == Registry.config(env.instance).routing.attempts) do
-      {:ok, node} when node == node() ->
-        if current?(env.instance, id),
-          do: env |> local(cell, call, false) |> draining(env, cell, id, call, attempts, until),
-          else: retry(env, cell, id, call, attempts, until, :fenced)
+  defp owned(%{env: env, cell: cell, id: id} = req, attempts, until) do
+    first? = attempts == Registry.config(env.instance).routing.attempts
 
-      {:ok, node} ->
-        forward(env, cell, id, call, node, attempts, until)
-
-      {:error, {:unavailable, owner, _}} ->
-        case Takeover.recover(env.instance, id, owner) do
-          {:ok, node} when node == node() -> local(env, cell, call, false)
-          {:ok, _} -> retry(env, cell, id, call, attempts, until, :taken_elsewhere)
-          :stale -> retry(env, cell, id, call, attempts, until, :stale)
-          :no_quorum -> {:error, {:unavailable, :no_quorum}}
-          {:error, reason} -> Unavailable.error(env.instance, reason)
-        end
-
+    case owner(env, cell, id, first?) do
+      {:ok, node} when node == node() -> owned_local(req, attempts, until)
+      {:ok, node} -> forward(req, node, attempts, until)
+      {:error, {:unavailable, owner, _}} -> recover_owned(req, owner, attempts, until)
       # The cell's preferred node left the members after this node chose it, and this node's view still
       # has it: the call did not run, and the view catches up while it waits (design §8.11).
-      {:error, :draining} ->
-        wait(env.instance, true, attempts, until, fn a, u -> retry(env, cell, id, call, a, u, :draining) end)
+      {:error, :draining} -> wait(env.instance, true, attempts, until, &retry(req, &1, &2, :draining))
+      error -> unavailable(env.instance, error)
+    end
+  end
 
-      error ->
-        unavailable(env.instance, error)
+  defp owned_local(%{env: env, cell: cell, id: id, call: call} = req, attempts, until) do
+    if current?(env.instance, id),
+      do: env |> local(cell, call, false) |> draining(req, attempts, until),
+      else: retry(req, attempts, until, :fenced)
+  end
+
+  defp recover_owned(%{env: env, cell: cell, id: id, call: call} = req, owner, attempts, until) do
+    case Takeover.recover(env.instance, id, owner) do
+      {:ok, node} when node == node() -> local(env, cell, call, false)
+      {:ok, _} -> retry(req, attempts, until, :taken_elsewhere)
+      :stale -> retry(req, attempts, until, :stale)
+      :no_quorum -> {:error, {:unavailable, :no_quorum}}
+      {:error, reason} -> Unavailable.error(env.instance, reason)
     end
   end
 
@@ -262,62 +268,77 @@ defmodule Atanor.Dispatch do
     end
   end
 
-  defp forward(env, cell, id, call, node, attempts, until) do
+  defp forward(%{env: env, cell: cell, call: call} = req, node, attempts, until) do
     ref = make_ref()
     started = System.monotonic_time()
-    args = [env.instance, Env.worker(env), env.deployment.id, env.socket, env.depth, cell, call, self(), ref]
+    outcome = send_remote(env, cell, call, node, ref)
+    flush(ref)
+    emit_forward(env, cell, node, started, outcome)
+    handle_forward(outcome, req, node, attempts, until)
+  end
+
+  defp send_remote(env, cell, call, node, ref) do
+    payload = %{
+      instance: env.instance,
+      worker: Env.worker(env),
+      id: env.deployment.id,
+      socket: env.socket,
+      depth: env.depth,
+      cell: cell,
+      call: call,
+      from: self(),
+      ref: ref
+    }
 
     # The link is made here, so that a failure of the call itself always counts as possibly started: a call
     # that connects by itself can start the handler and lose the link before the caller hears of it.
-    outcome =
-      cond do
-        blocked?(env.instance, node, call) ->
-          {:lost, :unreachable, false}
+    cond do
+      blocked?(env.instance, node, call) ->
+        {:lost, :unreachable, false}
 
-        node not in Node.list() and not Node.connect(node) ->
-          {:lost, :noconnection, false}
+      node not in Node.list() and not Node.connect(node) ->
+        {:lost, :noconnection, false}
 
-        true ->
-          try do
-            :erpc.call(node, __MODULE__, :remote, args, Registry.config(env.instance).routing.remote_timeout_ms)
-          catch
-            # Sent over a connection that later failed: the node may still have received it.
-            :error, {:erpc, reason} -> {:lost, reason, true}
-            kind, reason -> {:lost, {kind, reason}, true}
-          end
-      end
+      true ->
+        rpc_remote(node, payload, Registry.config(env.instance).routing.remote_timeout_ms)
+    end
+  end
 
-    flush(ref)
-    status = forward_status(outcome)
+  defp rpc_remote(node, payload, timeout) do
+    :erpc.call(node, __MODULE__, :remote, [payload], timeout)
+  catch
+    # Sent over a connection that later failed: the node may still have received it.
+    :error, {:erpc, reason} -> {:lost, reason, true}
+    kind, reason -> {:lost, {kind, reason}, true}
+  end
 
+  defp emit_forward(env, cell, node, started, outcome) do
     :telemetry.execute([:atanor, :forward], %{duration: System.monotonic_time() - started}, %{
       worker: Env.worker(env),
       deployment: env.deployment.id,
       cell: cell,
       target: node,
-      result: status
+      result: forward_status(outcome)
     })
+  end
 
-    case outcome do
-      {:executed, result} ->
-        draining(result, env, cell, id, call, attempts, until)
+  defp handle_forward({:executed, result}, req, _node, attempts, until), do: draining(result, req, attempts, until)
 
-      {:rejected, _reason} ->
-        {:error, {:unavailable, :deployment_unavailable}}
+  defp handle_forward({:rejected, _reason}, _req, _node, _attempts, _until),
+    do: {:error, {:unavailable, :deployment_unavailable}}
 
-      {:moved, _} ->
-        handoff(env, node, attempts, until, fn a, u -> retry(env, cell, id, call, a, u, {:moved, node}) end)
+  defp handle_forward({:moved, _}, req, node, attempts, until),
+    do: handoff(req.env, node, attempts, until, &retry(req, &1, &2, {:moved, node}))
 
-      # The call never reached the node (or it never started).
-      {:lost, reason, false} ->
-        handoff(env, node, attempts, until, fn a, u -> retry(env, cell, id, call, a, u, {:lost, node, reason}) end)
+  # The call never reached the node (or it never started).
+  defp handle_forward({:lost, reason, false}, req, node, attempts, until),
+    do: handoff(req.env, node, attempts, until, &retry(req, &1, &2, {:lost, node, reason}))
 
-      # It started and the node was lost or too slow: the effect is unknown.
-      {:lost, _reason, true} ->
-        if idempotent?(call),
-          do: handoff(env, node, attempts, until, fn a, u -> retry(env, cell, id, call, a, u, :unknown) end),
-          else: {:error, :unknown_outcome}
-    end
+  # It started and the node was lost or too slow: the effect is unknown.
+  defp handle_forward({:lost, _reason, true}, req, node, attempts, until) do
+    if idempotent?(req.call),
+      do: handoff(req.env, node, attempts, until, &retry(req, &1, &2, :unknown)),
+      else: {:error, :unknown_outcome}
   end
 
   # A node that is leaving still runs its cells until they are handed off: only a call that a
@@ -327,14 +348,14 @@ defmodule Atanor.Dispatch do
 
   # A cell call refused with `owner_down` or `draining` did not run (design §8.4). While a node leaves, that is a
   # node that hibernated the cell and refused to wake it: the call waits for the handoff like the others.
-  defp draining({:error, {:unavailable, reason}} = refused, env, cell, id, call, attempts, until)
+  defp draining({:error, {:unavailable, reason}} = refused, %{env: env} = req, attempts, until)
        when reason in [:owner_down, :draining] do
     if Detector.any_left?(env.instance),
-      do: wait(env.instance, true, attempts, until, fn a, u -> retry(env, cell, id, call, a, u, reason) end),
+      do: wait(env.instance, true, attempts, until, &retry(req, &1, &2, reason)),
       else: refused
   end
 
-  defp draining(result, _env, _cell, _id, _call, _attempts, _until), do: result
+  defp draining(result, _req, _attempts, _until), do: result
 
   defp handoff(env, node, attempts, until, retry),
     do: wait(env.instance, Detector.left?(env.instance, node), attempts, until, retry)
@@ -343,6 +364,7 @@ defmodule Atanor.Dispatch do
   # such failure, however many tries that takes; after it the usual count applies, now spent.
   @doc false
   # Shared with `Atanor.Cell`, for the cell calls of a handler.
+  @spec wait(atom, boolean, pos_integer, integer | nil, (pos_integer, integer | nil -> term)) :: term
   def wait(_instance, false, attempts, until, retry), do: retry.(attempts, until)
 
   def wait(instance, true, attempts, until, retry) do
@@ -356,19 +378,19 @@ defmodule Atanor.Dispatch do
   defp forward_status({:moved, _}), do: :moved
   defp forward_status({:lost, _, started?}), do: if(started?, do: :unknown_outcome, else: :lost)
 
-  defp retry(env, _cell, _id, _call, attempts, _until, reason) when attempts <= 1,
+  defp retry(%{env: env}, attempts, _until, reason) when attempts <= 1,
     do: Unavailable.error(env.instance, reason)
 
   # Whatever made the call wait did not start it, except `:unknown`: a repeat after a start is not refused.
-  defp retry(env, cell, id, call, attempts, until, reason) do
+  defp retry(%{env: env} = req, attempts, until, reason) do
     if reason != :unknown and env.depth == 0 and Atanor.Admission.expired?(),
       do: Cell.queue_timeout(),
-      else: retried(env, cell, id, call, attempts, until)
+      else: retried(req, attempts, until)
   end
 
-  defp retried(env, cell, id, call, attempts, until) do
+  defp retried(%{env: env} = req, attempts, until) do
     Process.sleep(Registry.config(env.instance).routing.retry_ms)
-    owned(env, cell, id, call, attempts - 1, until)
+    owned(req, attempts - 1, until)
   end
 
   # A repeated call has the same effect as one: reads, and alarms, which are
@@ -390,7 +412,18 @@ defmodule Atanor.Dispatch do
   # Runs on the node a call was forwarded to. Returns `{:moved, node | nil}`
   # when this node does not own the cell, `{:rejected, reason}` when it cannot
   # run the deployment, and `{:executed, result}`; only the last means the call ran.
-  def remote(instance, worker, id, socket, depth, cell, call, from, ref) do
+  @spec remote(map) :: {:executed, term} | {:moved, node | nil} | {:rejected, term}
+  def remote(%{
+        instance: instance,
+        worker: worker,
+        id: id,
+        socket: socket,
+        depth: depth,
+        cell: cell,
+        call: call,
+        from: from,
+        ref: ref
+      }) do
     with {:ok, deployment} <- admit(instance, worker, id, cell) do
       send(from, {:atanor_started, ref})
       env = %{Env.new(instance, deployment) | socket: socket, depth: depth}
@@ -428,7 +461,8 @@ defmodule Atanor.Dispatch do
 
   # `:lost` is a definite answer: the lease or the router says another node serves the cell. `{:unknown, reason}`
   # is any other failure of the read (a timeout, an overloaded cell); it stops a new handler but not one
-  # that is running. `{:lost, reason}` is a lost cell that is `:held_elsewhere` (a node outside the cluster holds its lease) or `:draining` (this node hands its cells off).
+  # that is running. `{:lost, reason}` is a lost cell that is `:held_elsewhere` (a node outside the cluster holds
+  # its lease) or `:draining` (this node hands its cells off).
   defp ownership(instance, id) do
     config = Registry.config(instance)
     routing = config.routing
@@ -442,39 +476,39 @@ defmodule Atanor.Dispatch do
         :owned
 
       true ->
-        if Atanor.HotCells.gated?(config), do: Atanor.HotCells.hold(instance, id, config.hot_cells.move_timeout_ms)
+        verify_ownership(instance, config, routing, id)
+    end
+  end
 
-        query = &Alambique.query(config.alambique, id, "SELECT 1", [], &1)
+  defp verify_ownership(instance, config, routing, id) do
+    if Atanor.HotCells.gated?(config), do: Atanor.HotCells.hold(instance, id, config.hot_cells.move_timeout_ms)
+    query = &Alambique.query(config.alambique, id, "SELECT 1", [], &1)
 
-        case Cell.within_deadline(config.alambique, id, :read, [verify_lease: true], query) do
-          {:ok, _} ->
-            if Alambique.owner(config.alambique, id) == {:ok, node()} do
-              Registry.put_verified(instance, id, routing.owner_check_cells)
-              :owned
-            else
-              :lost
-            end
+    case Cell.within_deadline(config.alambique, id, :read, [verify_lease: true], query) do
+      {:ok, _} -> confirm_owner(instance, config.alambique, routing.owner_check_cells, id)
+      {:error, {:lease_unreadable, _}} -> :owned
+      # The router of this node refuses to wake the cell: it hands its cells off.
+      {:error, :draining} -> {:lost, :draining}
+      {:error, reason} when reason in [:fenced, :lease_lost, :lease_expired] -> :lost
+      # The lease names another node that this one cannot reach.
+      {:error, {:unavailable, owner, _expires}} -> unreachable_owner(instance, owner)
+      {:error, reason} -> {:unknown, unknown_owner(reason)}
+    end
+  end
 
-          {:error, {:lease_unreadable, _}} ->
-            :owned
+  defp confirm_owner(instance, alambique, check_cells, id) do
+    if Alambique.owner(alambique, id) == {:ok, node()} do
+      Registry.put_verified(instance, id, check_cells)
+      :owned
+    else
+      :lost
+    end
+  end
 
-          # The router of this node refuses to wake the cell: it hands its cells off.
-          {:error, :draining} ->
-            {:lost, :draining}
-
-          {:error, reason} when reason in [:fenced, :lease_lost, :lease_expired] ->
-            :lost
-
-          # The lease names another node that this one cannot reach.
-          {:error, {:unavailable, owner, _expires}} ->
-            case Takeover.unreachable(instance, owner) do
-              :held_elsewhere -> {:lost, :held_elsewhere}
-              _ -> :lost
-            end
-
-          {:error, reason} ->
-            {:unknown, unknown_owner(reason)}
-        end
+  defp unreachable_owner(instance, owner) do
+    case Takeover.unreachable(instance, owner) do
+      :held_elsewhere -> {:lost, :held_elsewhere}
+      _ -> :lost
     end
   end
 
@@ -577,27 +611,25 @@ defmodule Atanor.Dispatch do
   # after failing for such a reason (`Cell.recording/1`); any other term is the handler's own
   # (`Atanor.Jobs`, design §15.4). A WASM job has no such match: see `failed?/3`.
   defp classify(result, call, env) do
-    cond do
-      not failed?(result, call, env) ->
-        result
-
-      Cell.unknown_outcome?() ->
-        {:error, :unknown_outcome}
-
-      reason = Cell.unavailable_reason() ->
-        case reason do
-          :overloaded -> {:error, :overloaded}
-          {:foreign_store, _} -> {:error, reason}
-          _ -> {:error, {:unavailable, reason}}
-        end
-
-      Cell.unanswered?() and match?({:job, _}, call) ->
-        {:error, {:unavailable, :owner_unreachable}}
-
-      true ->
-        result
+    if failed?(result, call, env) do
+      classify_failure(result, call)
+    else
+      result
     end
   end
+
+  defp classify_failure(result, call) do
+    cond do
+      Cell.unknown_outcome?() -> {:error, :unknown_outcome}
+      reason = Cell.unavailable_reason() -> classify_unavailable(reason)
+      Cell.unanswered?() and match?({:job, _}, call) -> {:error, {:unavailable, :owner_unreachable}}
+      true -> result
+    end
+  end
+
+  defp classify_unavailable(:overloaded), do: {:error, :overloaded}
+  defp classify_unavailable({:foreign_store, _} = reason), do: {:error, reason}
+  defp classify_unavailable(reason), do: {:error, {:unavailable, reason}}
 
   # The error of a handler that returns, unchanged, one that a cell call gave it.
   defp failed?({:ok, {:error, reason}}, {:job, _}, _env), do: Enum.any?(Cell.returned_errors(), &(&1 === reason))

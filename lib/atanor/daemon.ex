@@ -258,9 +258,8 @@ defmodule Atanor.Daemon do
 
     with {:ok, file} <- decode(file_contents),
          {:ok, layers} <- layers(env, file),
-         {:ok, values} <- resolve(layers, read),
-         {:ok, settings} <- build(values, env, read, opts) do
-      {:ok, settings}
+         {:ok, values} <- resolve(layers, read) do
+      build(values, env, read, opts)
     end
   end
 
@@ -308,19 +307,28 @@ defmodule Atanor.Daemon do
   def store(url, env, opts \\ []) when is_binary(url) and is_map(env) do
     read = Keyword.get(opts, :read_file, &File.read/1)
 
-    with {:ok, layers} <- layers(Map.put(env, @store_key, url), %{}),
-         {:ok, values} <- resolve(layers, read),
-         {parsed, []} <- parse_all(Enum.filter(values, &store_value?/1)),
+    with {:ok, parsed} <- resolve_store_values(url, env, read),
          {:ok, aws} <- credentials(parsed, env, read, opts) do
-      {store, prefix} = s3_store(parsed, aws)
-      prefix = if prefix == "", do: @default_prefix, else: prefix
+      build_store(parsed, aws)
+    end
+  end
 
-      with {:ok, _} <- validate(store: store, prefix: prefix, data_dir: @default_data_dir) do
-        {:ok, %{store: store, prefix: prefix, children: credential_children(aws), credentials: aws.source}}
+  defp resolve_store_values(url, env, read) do
+    with {:ok, layers} <- layers(Map.put(env, @store_key, url), %{}),
+         {:ok, values} <- resolve(layers, read) do
+      case parse_all(Enum.filter(values, &store_value?/1)) do
+        {parsed, []} -> {:ok, parsed}
+        {_, errors} -> {:error, errors}
       end
-    else
-      {_, [_ | _] = errors} -> {:error, errors}
-      {:error, _} = error -> error
+    end
+  end
+
+  defp build_store(parsed, aws) do
+    {store, prefix} = s3_store(parsed, aws)
+    prefix = if prefix == "", do: @default_prefix, else: prefix
+
+    with {:ok, _} <- validate(store: store, prefix: prefix, data_dir: @default_data_dir) do
+      {:ok, %{store: store, prefix: prefix, children: credential_children(aws), credentials: aws.source}}
     end
   end
 
@@ -379,26 +387,29 @@ defmodule Atanor.Daemon do
 
   defp file_layer(file) do
     index = Map.new(@known -- [@config_var], &{file_key(&1), &1})
-
-    Enum.reduce(Enum.sort(file), {%{}, []}, fn {key, value}, {layer, errors} ->
-      cond do
-        not Map.has_key?(index, key) ->
-          {layer, errors ++ [unknown("key #{inspect(key)} of the config file", key, Map.keys(index))]}
-
-        index[key] in @boot ->
-          {layer, errors ++ ["file key #{key}: #{index[key]} is read before the VM boots: set it in the environment"]}
-
-        is_nil(value) ->
-          {layer, errors}
-
-        is_binary(value) or is_integer(value) ->
-          {put_text(layer, index[key], to_string(value)), errors}
-
-        true ->
-          {layer, errors ++ ["file key #{key}: must be a string or an integer"]}
-      end
-    end)
+    Enum.reduce(Enum.sort(file), {%{}, []}, &add_file_entry(&1, &2, index))
   end
+
+  defp add_file_entry({key, value}, {layer, errors}, index) do
+    case Map.fetch(index, key) do
+      :error ->
+        {layer, errors ++ [unknown("key #{inspect(key)} of the config file", key, Map.keys(index))]}
+
+      {:ok, name} ->
+        apply_file_value(key, name, value, layer, errors)
+    end
+  end
+
+  defp apply_file_value(key, name, _value, layer, errors) when name in @boot,
+    do: {layer, errors ++ ["file key #{key}: #{name} is read before the VM boots: set it in the environment"]}
+
+  defp apply_file_value(_key, _name, nil, layer, errors), do: {layer, errors}
+
+  defp apply_file_value(_key, name, value, layer, errors) when is_binary(value) or is_integer(value),
+    do: {put_text(layer, name, to_string(value)), errors}
+
+  defp apply_file_value(key, _name, _value, layer, errors),
+    do: {layer, errors ++ ["file key #{key}: must be a string or an integer"]}
 
   defp put_text(layer, name, text), do: if(blank(text), do: Map.put(layer, name, text), else: layer)
 
@@ -640,59 +651,70 @@ defmodule Atanor.Daemon do
 
   defp options(v, aws, advertise) do
     {store, prefix} = s3_store(v, aws)
-
     {ip, port} = v["ATANOR_LISTEN"] || {@any, 4000}
 
-    opts =
-      [store: store, data_dir: v["ATANOR_DATA_DIR"] || @default_data_dir, ip: ip, port: port]
-      |> put_unless(prefix == "", :prefix, prefix)
-      |> put_unless(is_nil(v["ATANOR_BEHIND_TLS_PROXY"]), :behind_tls_proxy, v["ATANOR_BEHIND_TLS_PROXY"])
-      |> put_unless(is_nil(v["ATANOR_HOSTS"]), :hosts, v["ATANOR_HOSTS"])
-      |> put_unless(is_nil(v["ATANOR_HTTP_ALLOW"]), :http_allow, v["ATANOR_HTTP_ALLOW"])
-      |> put_unless(is_nil(v["ATANOR_NAMESPACES"]), :namespaces, v["ATANOR_NAMESPACES"])
-      |> put_listener(:admin, v["ATANOR_ADMIN_LISTEN"], 4001, v["ATANOR_ADMIN_TOKEN"],
-        header_timeout_ms: v["ATANOR_ADMIN_HEADER_TIMEOUT_MS"],
-        body_timeout_ms: v["ATANOR_ADMIN_BODY_TIMEOUT_MS"]
-      )
-      |> put_listener(:dashboard, v["ATANOR_DASHBOARD_LISTEN"], 4002, v["ATANOR_DASHBOARD_TOKEN"])
-      |> put_group(:release, id: v["ATANOR_RELEASE"])
-      |> put_group(:memory, limit_bytes: v["ATANOR_MEMORY_LIMIT"])
-      |> put_group(:disk, max_bytes: v["ATANOR_DISK_LIMIT"])
-      |> put_group(:alambique,
-        preset: v["ATANOR_PRESET"],
-        lease_ttl_ms: v["ATANOR_LEASE_TTL_MS"],
-        node_id: v["ATANOR_NODE_ID"],
-        awake: take_keys(v, @awake_keys),
-        sql: take_keys(v, @sql_keys),
-        feed: take_keys(v, @feed_keys),
-        wal: for(bytes <- [v["ATANOR_WAL_LIMIT"]], bytes, do: {:max_bytes, bytes}),
-        compaction: take_keys(v, @compaction_keys),
-        lazy_restore: take_keys(v, @lazy_restore_keys),
-        registry: registry(v, advertise)
-      )
-      |> put_group(:stop,
-        shutdown_ms: v["ATANOR_SHUTDOWN_MS"],
-        drain_timeout_ms: v["ATANOR_DRAIN_TIMEOUT_MS"],
-        drain_concurrency: v["ATANOR_DRAIN_CONCURRENCY"]
-      )
-      |> put_group(:detector, acceptable_pause_ms: v["ATANOR_DETECTOR_PAUSE_MS"])
-      |> put_group(:rebalance,
-        enabled: v["ATANOR_REBALANCE"],
-        max_moves_per_s: v["ATANOR_REBALANCE_MAX_MOVES_PER_S"],
-        start_delay_ms: v["ATANOR_REBALANCE_START_DELAY_MS"]
-      )
-      |> put_group(:websocket,
-        compress: v["ATANOR_WEBSOCKET_COMPRESS"],
-        allowed_origins: v["ATANOR_WEBSOCKET_ALLOWED_ORIGINS"]
-      )
-      |> put_group(:http,
-        queue_wait_ms: v["ATANOR_HTTP_QUEUE_WAIT_MS"],
-        max_connections: v["ATANOR_HTTP_MAX_CONNECTIONS"],
-        header_timeout_ms: v["ATANOR_HTTP_HEADER_TIMEOUT_MS"],
-        body_timeout_ms: v["ATANOR_HTTP_BODY_TIMEOUT_MS"]
-      )
+    [store: store, data_dir: v["ATANOR_DATA_DIR"] || @default_data_dir, ip: ip, port: port]
+    |> put_core_options(v, prefix)
+    |> put_alambique_options(v, advertise)
+    |> put_runtime_options(v)
+    |> validate()
+  end
 
-    validate(opts)
+  defp put_core_options(opts, v, prefix) do
+    opts
+    |> put_unless(prefix == "", :prefix, prefix)
+    |> put_unless(is_nil(v["ATANOR_BEHIND_TLS_PROXY"]), :behind_tls_proxy, v["ATANOR_BEHIND_TLS_PROXY"])
+    |> put_unless(is_nil(v["ATANOR_HOSTS"]), :hosts, v["ATANOR_HOSTS"])
+    |> put_unless(is_nil(v["ATANOR_HTTP_ALLOW"]), :http_allow, v["ATANOR_HTTP_ALLOW"])
+    |> put_unless(is_nil(v["ATANOR_NAMESPACES"]), :namespaces, v["ATANOR_NAMESPACES"])
+    |> put_listener(:admin, v["ATANOR_ADMIN_LISTEN"], 4001, v["ATANOR_ADMIN_TOKEN"],
+      header_timeout_ms: v["ATANOR_ADMIN_HEADER_TIMEOUT_MS"],
+      body_timeout_ms: v["ATANOR_ADMIN_BODY_TIMEOUT_MS"]
+    )
+    |> put_listener(:dashboard, v["ATANOR_DASHBOARD_LISTEN"], 4002, v["ATANOR_DASHBOARD_TOKEN"])
+    |> put_group(:release, id: v["ATANOR_RELEASE"])
+    |> put_group(:memory, limit_bytes: v["ATANOR_MEMORY_LIMIT"])
+    |> put_group(:disk, max_bytes: v["ATANOR_DISK_LIMIT"])
+  end
+
+  defp put_alambique_options(opts, v, advertise) do
+    put_group(opts, :alambique,
+      preset: v["ATANOR_PRESET"],
+      lease_ttl_ms: v["ATANOR_LEASE_TTL_MS"],
+      node_id: v["ATANOR_NODE_ID"],
+      awake: take_keys(v, @awake_keys),
+      sql: take_keys(v, @sql_keys),
+      feed: take_keys(v, @feed_keys),
+      wal: for(bytes <- [v["ATANOR_WAL_LIMIT"]], bytes, do: {:max_bytes, bytes}),
+      compaction: take_keys(v, @compaction_keys),
+      lazy_restore: take_keys(v, @lazy_restore_keys),
+      registry: registry(v, advertise)
+    )
+  end
+
+  defp put_runtime_options(opts, v) do
+    opts
+    |> put_group(:stop,
+      shutdown_ms: v["ATANOR_SHUTDOWN_MS"],
+      drain_timeout_ms: v["ATANOR_DRAIN_TIMEOUT_MS"],
+      drain_concurrency: v["ATANOR_DRAIN_CONCURRENCY"]
+    )
+    |> put_group(:detector, acceptable_pause_ms: v["ATANOR_DETECTOR_PAUSE_MS"])
+    |> put_group(:rebalance,
+      enabled: v["ATANOR_REBALANCE"],
+      max_moves_per_s: v["ATANOR_REBALANCE_MAX_MOVES_PER_S"],
+      start_delay_ms: v["ATANOR_REBALANCE_START_DELAY_MS"]
+    )
+    |> put_group(:websocket,
+      compress: v["ATANOR_WEBSOCKET_COMPRESS"],
+      allowed_origins: v["ATANOR_WEBSOCKET_ALLOWED_ORIGINS"]
+    )
+    |> put_group(:http,
+      queue_wait_ms: v["ATANOR_HTTP_QUEUE_WAIT_MS"],
+      max_connections: v["ATANOR_HTTP_MAX_CONNECTIONS"],
+      header_timeout_ms: v["ATANOR_HTTP_HEADER_TIMEOUT_MS"],
+      body_timeout_ms: v["ATANOR_HTTP_BODY_TIMEOUT_MS"]
+    )
   end
 
   defp validate(opts) do
