@@ -146,17 +146,17 @@ pub fn compile(
     Ok((tracked(component), source))
 }
 
-fn mac(key: &[u8], path: &Path, payload: &[u8]) -> HmacSha256 {
-    let mut mac = HmacSha256::new_from_slice(key).expect("HMAC takes any key length");
+fn mac(key: &[u8], path: &Path, payload: &[u8]) -> Option<HmacSha256> {
+    let mut mac = HmacSha256::new_from_slice(key).ok()?;
     mac.update(path.file_name().map_or(&[][..], |n| n.as_encoded_bytes()));
     mac.update(&[0]);
     mac.update(payload);
-    mac
+    Some(mac)
 }
 
 fn load(engine: &Engine, file: &[u8], key: &[u8], path: &Path) -> Option<Component> {
     let (tag, payload) = file.split_at_checked(32)?;
-    if mac(key, path, payload).verify_slice(tag).is_err() {
+    if mac(key, path, payload)?.verify_slice(tag).is_err() {
         if !WARNED.swap(true, Relaxed) {
             eprintln!(
                 "atanor_wasm: rejected a compile cache file this node did not write: {}",
@@ -168,11 +168,13 @@ fn load(engine: &Engine, file: &[u8], key: &[u8], path: &Path) -> Option<Compone
     // SAFETY: the payload is the output of `Component::serialize` that this
     // node wrote, and the MAC under the node's secret shows it is unchanged
     // and was written for this file name.
-    unsafe { Component::deserialize(engine, payload).ok() }
+    unsafe { Component::deserialize(engine, payload) }.ok()
 }
 
 fn store(path: &Path, key: &[u8], serialized: &[u8]) -> std::io::Result<()> {
-    let tag = mac(key, path, serialized).finalize().into_bytes();
+    let mac =
+        mac(key, path, serialized).ok_or_else(|| std::io::Error::other("invalid hmac key"))?;
+    let tag = mac.finalize().into_bytes();
     write_private(path, &[&tag, serialized])?;
     // A directory made by an earlier release may be open to others.
     match path.parent() {
@@ -258,14 +260,19 @@ fn granted(name: &str, grants: Grants) -> Result<(), PrepareError> {
     }
 }
 
-/// Links the granted imports and pre-instantiates. Names the first import
-/// that is not granted, so a manifest error is clear, and the handler a
-/// granted binding needs but the component does not export.
-pub fn prepare(compiled: &Compiled, grants: Grants) -> Result<Prepared, PrepareError> {
-    let engine = &engine::runtime()
-        .ok_or_else(|| PrepareError::Other("not configured".into()))?
-        .engine;
-    let component_type = compiled.component.component_type();
+struct ExportedHandlers {
+    alarm: bool,
+    socket: bool,
+    local: bool,
+    job: bool,
+}
+
+fn check_contract(
+    engine: &Engine,
+    component: &Component,
+    grants: Grants,
+) -> Result<ExportedHandlers, PrepareError> {
+    let component_type = component.component_type();
     for (name, item) in component_type.imports(engine) {
         if matches!(item.ty, ComponentItem::ComponentInstance(_)) {
             granted(name, grants)?;
@@ -276,22 +283,25 @@ pub fn prepare(compiled: &Compiled, grants: Grants) -> Result<Prepared, PrepareE
             .exports(engine)
             .any(|(name, _)| name == wanted)
     };
-    let (alarm_handler, socket_handler, job_handler) = (
-        exports(ALARM_HANDLER),
-        exports(SOCKET_HANDLER),
-        exports(JOB_HANDLER),
-    );
-    let socket_local = exports(SOCKET_LOCAL);
+    let handlers = ExportedHandlers {
+        alarm: exports(ALARM_HANDLER),
+        socket: exports(SOCKET_HANDLER),
+        local: exports(SOCKET_LOCAL),
+        job: exports(JOB_HANDLER),
+    };
     for (needed, present, name) in [
-        (grants.alarms, alarm_handler, ALARM_HANDLER),
-        (grants.sockets, socket_handler, SOCKET_HANDLER),
-        (grants.jobs, job_handler, JOB_HANDLER),
+        (grants.alarms, handlers.alarm, ALARM_HANDLER),
+        (grants.sockets, handlers.socket, SOCKET_HANDLER),
+        (grants.jobs, handlers.job, JOB_HANDLER),
     ] {
         if needed && !present {
             return Err(PrepareError::MissingExport(name.to_string()));
         }
     }
+    Ok(handlers)
+}
 
+fn build_linker(engine: &Engine, grants: Grants) -> Result<Linker<State>, PrepareError> {
     let other = |e: wasmtime::Error| PrepareError::Other(format!("{e:#}"));
     let mut linker = Linker::<State>::new(engine);
     wasmtime_wasi::p2::add_to_linker_async(&mut linker).map_err(other)?;
@@ -332,21 +342,36 @@ pub fn prepare(compiled: &Compiled, grants: Grants) -> Result<Prepared, PrepareE
     if grants.jobs {
         host::link_jobs(&mut linker).map_err(other)?;
     }
+    Ok(linker)
+}
 
+/// Links the granted imports and pre-instantiates. Names the first import
+/// that is not granted, so a manifest error is clear, and the handler a
+/// granted binding needs but the component does not export.
+pub fn prepare(compiled: &Compiled, grants: Grants) -> Result<Prepared, PrepareError> {
+    let runtime = engine::runtime().ok_or_else(|| PrepareError::Other("not configured".into()))?;
+    let handlers = check_contract(&runtime.engine, &compiled.component, grants)?;
+    let linker = build_linker(&runtime.engine, grants)?;
+
+    let other = |e: wasmtime::Error| PrepareError::Other(format!("{e:#}"));
     let instance_pre = linker.instantiate_pre(&compiled.component).map_err(other)?;
-    let alarm = alarm_handler
+    let alarm = handlers
+        .alarm
         .then(|| alarm::AlarmGuestPre::new(instance_pre.clone()).map(AssertUnwindSafe))
         .transpose()
         .map_err(other)?;
-    let socket = socket_handler
+    let socket = handlers
+        .socket
         .then(|| socket::SocketGuestPre::new(instance_pre.clone()).map(AssertUnwindSafe))
         .transpose()
         .map_err(other)?;
-    let local = socket_local
+    let local = handlers
+        .local
         .then(|| local::LocalGuestPre::new(instance_pre.clone()).map(AssertUnwindSafe))
         .transpose()
         .map_err(other)?;
-    let job = job_handler
+    let job = handlers
+        .job
         .then(|| job::JobGuestPre::new(instance_pre.clone()).map(AssertUnwindSafe))
         .transpose()
         .map_err(other)?;
@@ -357,7 +382,7 @@ pub fn prepare(compiled: &Compiled, grants: Grants) -> Result<Prepared, PrepareE
         socket,
         local,
         job,
-        calls: engine::worker_gate(),
+        calls: runtime.worker_gate(),
         queued: AtomicUsize::new(0),
     })
 }
@@ -509,9 +534,14 @@ mod tests {
         assert!(compile(engine(), b"not a component", None).is_err());
     }
 
-    #[test]
-    fn imports_need_their_grants() {
+    fn with_grant(mut base: Grants, f: impl FnOnce(&mut Grants)) -> Grants {
+        f(&mut base);
+        base
+    }
+
+    fn grant_cases() -> Vec<(&'static str, Grants, bool)> {
         let none = Grants::default();
+        let sql = with_grant(none, |g| g.sql = true);
         let all = Grants {
             sql: true,
             secrets: true,
@@ -521,74 +551,32 @@ mod tests {
             sockets: true,
             jobs: false,
         };
-        let cases = [
+        vec![
             ("hello", none, true),
             ("cell", none, false),
-            ("cell", Grants { sql: true, ..none }, true),
-            ("secret", Grants { sql: true, ..none }, false),
-            (
-                "secret",
-                Grants {
-                    secrets: true,
-                    ..none
-                },
-                true,
-            ),
-            ("caller", Grants { call: true, ..none }, true),
+            ("cell", sql, true),
+            ("secret", sql, false),
+            ("secret", with_grant(none, |g| g.secrets = true), true),
+            ("caller", with_grant(none, |g| g.call = true), true),
             ("outbound", none, false),
-            ("outbound", Grants { http: true, ..none }, true),
-            (
-                "sneaky",
-                Grants {
-                    sql: true,
-                    secrets: true,
-                    ..none
-                },
-                false,
-            ),
+            ("outbound", with_grant(none, |g| g.http = true), true),
+            ("sneaky", with_grant(sql, |g| g.secrets = true), false),
             ("sneaky", all, true),
             ("alarm", none, false),
-            ("alarm", Grants { sql: true, ..none }, false),
-            (
-                "alarm",
-                Grants {
-                    sql: true,
-                    alarms: true,
-                    ..none
-                },
-                true,
-            ),
-            ("socket", Grants { sql: true, ..none }, false),
-            (
-                "socket",
-                Grants {
-                    sql: true,
-                    sockets: true,
-                    ..none
-                },
-                true,
-            ),
-            (
-                "sneaky",
-                Grants {
-                    alarms: true,
-                    ..all
-                },
-                true,
-            ),
+            ("alarm", sql, false),
+            ("alarm", with_grant(sql, |g| g.alarms = true), true),
+            ("socket", sql, false),
+            ("socket", with_grant(sql, |g| g.sockets = true), true),
+            ("sneaky", with_grant(all, |g| g.alarms = true), true),
             ("job", none, false),
-            ("job", Grants { sql: true, ..none }, false),
-            (
-                "job",
-                Grants {
-                    sql: true,
-                    jobs: true,
-                    ..none
-                },
-                true,
-            ),
-        ];
-        for (guest, grants, ok) in cases {
+            ("job", sql, false),
+            ("job", with_grant(sql, |g| g.jobs = true), true),
+        ]
+    }
+
+    #[test]
+    fn imports_need_their_grants() {
+        for (guest, grants, ok) in grant_cases() {
             let (compiled, _) = compile(engine(), &fixture(guest), None).unwrap();
             let result = prepare(&compiled, grants);
             assert_eq!(

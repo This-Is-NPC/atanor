@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use rustler::{Atom, Encoder, LocalPid, OwnedEnv};
 use tokio::sync::oneshot;
@@ -16,7 +16,75 @@ use crate::stats;
 use crate::wire::Wire;
 
 mod atoms {
-    rustler::atoms! { atanor_wasm, host, ok, error }
+    rustler::atoms! {
+        atanor_wasm,
+        host,
+        partition,
+        query,
+        query_bounded,
+        execute,
+        batch,
+        secret,
+        call,
+        http,
+        set_alarm,
+        cancel_alarm,
+        enqueue,
+        enqueue_batch,
+        attach,
+        send_to_cell,
+        join_channel,
+        leave_channel,
+        publish,
+        channel_members,
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum HostOp {
+    Partition,
+    Query,
+    QueryBounded,
+    Execute,
+    Batch,
+    Secret,
+    Call,
+    Http,
+    SetAlarm,
+    CancelAlarm,
+    Enqueue,
+    EnqueueBatch,
+    Attach,
+    SendToCell,
+    JoinChannel,
+    LeaveChannel,
+    Publish,
+    ChannelMembers,
+}
+
+impl HostOp {
+    fn atom(self) -> Atom {
+        match self {
+            Self::Partition => atoms::partition(),
+            Self::Query => atoms::query(),
+            Self::QueryBounded => atoms::query_bounded(),
+            Self::Execute => atoms::execute(),
+            Self::Batch => atoms::batch(),
+            Self::Secret => atoms::secret(),
+            Self::Call => atoms::call(),
+            Self::Http => atoms::http(),
+            Self::SetAlarm => atoms::set_alarm(),
+            Self::CancelAlarm => atoms::cancel_alarm(),
+            Self::Enqueue => atoms::enqueue(),
+            Self::EnqueueBatch => atoms::enqueue_batch(),
+            Self::Attach => atoms::attach(),
+            Self::SendToCell => atoms::send_to_cell(),
+            Self::JoinChannel => atoms::join_channel(),
+            Self::LeaveChannel => atoms::leave_channel(),
+            Self::Publish => atoms::publish(),
+            Self::ChannelMembers => atoms::channel_members(),
+        }
+    }
 }
 
 wasmtime::component::bindgen!({
@@ -37,7 +105,12 @@ fn pending() -> &'static Pending {
     PENDING.get_or_init(Default::default)
 }
 
+fn lock_pending() -> MutexGuard<'static, HashMap<u64, oneshot::Sender<Wire>>> {
+    pending().lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// How a host call ended.
+#[derive(Debug, PartialEq)]
 pub enum Reply {
     Ok(Wire),
     Err { kind: String, message: String },
@@ -54,27 +127,26 @@ pub struct Link {
 impl Link {
     /// Asks Elixir to run `op`. Traps with the timeout limit when the
     /// deadline passes before the reply.
-    pub async fn call(&self, op: &str, args: Vec<Wire>) -> wasmtime::Result<Reply> {
+    pub async fn call(&self, op: HostOp, args: Vec<Wire>) -> wasmtime::Result<Reply> {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let id = NEXT.fetch_add(1, Relaxed);
         let (tx, rx) = oneshot::channel();
-        pending().lock().unwrap().insert(id, tx);
+        lock_pending().insert(id, tx);
         stats::bump(&stats::HOST_CALLS);
 
         let sent = OwnedEnv::new().send_and_clear(&self.pid, |env| {
-            let op = Atom::from_str(env, op).unwrap();
             (
                 atoms::atanor_wasm(),
                 self.tag,
                 atoms::host(),
                 id,
-                op,
+                op.atom(),
                 Wire::List(args),
             )
                 .encode(env)
         });
         if sent.is_err() {
-            pending().lock().unwrap().remove(&id);
+            lock_pending().remove(&id);
             return Err(wasmtime::Error::msg("the calling process is gone"));
         }
 
@@ -82,37 +154,43 @@ impl Link {
             Ok(Ok(wire)) => Ok(parse_reply(wire)),
             Ok(Err(_)) => Err(wasmtime::Error::msg("host reply dropped")),
             Err(_) => {
-                pending().lock().unwrap().remove(&id);
+                lock_pending().remove(&id);
                 Err(wasmtime::Error::new(LimitHit::Timeout))
             }
         }
     }
 }
 
+fn malformed_reply() -> Reply {
+    Reply::Err {
+        kind: "failed".into(),
+        message: "malformed host reply".into(),
+    }
+}
+
 fn parse_reply(wire: Wire) -> Reply {
-    match wire {
-        Wire::Tuple(mut t) if t.len() == 2 && t[0] == Wire::atom("ok") => Reply::Ok(t.remove(1)),
-        Wire::Tuple(t) if t.len() == 3 => match (&t[0], &t[1], &t[2]) {
-            (Wire::Atom(e), Wire::Atom(kind), Wire::Bin(m)) if e == "error" => Reply::Err {
-                kind: kind.clone(),
-                message: String::from_utf8_lossy(m).into_owned(),
-            },
-            _ => Reply::Err {
-                kind: "failed".into(),
-                message: "malformed host reply".into(),
-            },
-        },
-        _ => Reply::Err {
-            kind: "failed".into(),
-            message: "malformed host reply".into(),
-        },
+    let Wire::Tuple(items) = wire else {
+        return malformed_reply();
+    };
+    let mut it = items.into_iter();
+    match (it.next(), it.next(), it.next(), it.next()) {
+        (Some(Wire::Atom(tag)), Some(val), None, None) if tag == "ok" => Reply::Ok(val),
+        (Some(Wire::Atom(tag)), Some(Wire::Atom(kind)), Some(Wire::Bin(m)), None)
+            if tag == "error" =>
+        {
+            Reply::Err {
+                kind,
+                message: String::from_utf8_lossy(&m).into_owned(),
+            }
+        }
+        _ => malformed_reply(),
     }
 }
 
 /// Delivers Elixir's answer to the guest waiting for call `id`. A late
 /// reply (the guest timed out) is dropped.
 pub fn reply(id: u64, wire: Wire) {
-    if let Some(tx) = pending().lock().unwrap().remove(&id) {
+    if let Some(tx) = lock_pending().remove(&id) {
         let _ = tx.send(wire);
     }
 }
@@ -162,7 +240,7 @@ fn rows(w: Wire) -> cell::Rows {
         };
     };
     cell::Rows {
-        columns: columns.into_iter().map(|c| string(c)).collect(),
+        columns: columns.into_iter().map(string).collect(),
         rows: rows
             .into_iter()
             .map(|r| match r {
@@ -215,21 +293,29 @@ pub fn parse_headers(w: Wire) -> Vec<(String, String)> {
         .collect()
 }
 
+/// A decoded HTTP response `{status, headers, body}` from Elixir.
+#[derive(Debug, PartialEq)]
+pub struct ParsedResponse {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
 /// A response as Elixir returns it: `{status, headers, body}`.
-pub fn parse_response(w: Wire) -> Option<(u16, Vec<(String, String)>, Vec<u8>)> {
-    let Wire::Tuple(mut t) = w else { return None };
-    if t.len() != 3 {
-        return None;
-    }
-    let body = match t.pop()? {
-        Wire::Bin(b) => b,
-        _ => return None,
-    };
-    let headers = parse_headers(t.pop()?);
-    let Wire::Int(status) = t.pop()? else {
+pub fn parse_response(w: Wire) -> Option<ParsedResponse> {
+    let Wire::Tuple(items) = w else { return None };
+    let mut it = items.into_iter();
+    let (Some(Wire::Int(status)), Some(headers), Some(Wire::Bin(body)), None) =
+        (it.next(), it.next(), it.next(), it.next())
+    else {
         return None;
     };
-    Some((status as u16, headers, body))
+    let status = u16::try_from(status).ok()?;
+    Some(ParsedResponse {
+        status,
+        headers: parse_headers(headers),
+        body,
+    })
 }
 
 impl cell::Host for State {
@@ -242,13 +328,18 @@ impl cell::Host for State {
         Ok(
             match self
                 .link
-                .call("partition", vec![ns, key, Wire::text(partition_key)])
+                .call(HostOp::Partition, vec![ns, key, Wire::text(partition_key)])
                 .await?
             {
-                Reply::Ok(Wire::Tuple(mut t)) if t.len() == 2 => {
-                    let key = string(t.pop().unwrap());
-                    let namespace = string(t.pop().unwrap());
-                    Ok(cell::Address { namespace, key })
+                Reply::Ok(Wire::Tuple(items)) => {
+                    let mut it = items.into_iter();
+                    match (it.next(), it.next(), it.next()) {
+                        (Some(ns), Some(key), None) => Ok(cell::Address {
+                            namespace: string(ns),
+                            key: string(key),
+                        }),
+                        _ => Err(cell::Error::Failed("malformed host reply".into())),
+                    }
                 }
                 Reply::Ok(_) => Err(cell::Error::Failed("malformed host reply".into())),
                 Reply::Err { kind, message } => Err(cell_error(kind, message)),
@@ -262,7 +353,7 @@ impl cell::Host for State {
         sql: String,
         params: Vec<cell::Value>,
     ) -> wasmtime::Result<Result<cell::Rows, cell::Error>> {
-        self.sql("query", &c, sql, params, None).await
+        self.sql(HostOp::Query, &c, sql, params, None).await
     }
 
     async fn query_bounded(
@@ -272,7 +363,7 @@ impl cell::Host for State {
         params: Vec<cell::Value>,
         max_lag_ms: u32,
     ) -> wasmtime::Result<Result<cell::Rows, cell::Error>> {
-        self.sql("query_bounded", &c, sql, params, Some(max_lag_ms))
+        self.sql(HostOp::QueryBounded, &c, sql, params, Some(max_lag_ms))
             .await
     }
 
@@ -282,7 +373,7 @@ impl cell::Host for State {
         sql: String,
         params: Vec<cell::Value>,
     ) -> wasmtime::Result<Result<cell::Rows, cell::Error>> {
-        self.sql("execute", &c, sql, params, None).await
+        self.sql(HostOp::Execute, &c, sql, params, None).await
     }
 
     async fn batch(
@@ -303,7 +394,11 @@ impl cell::Host for State {
                 .collect(),
         );
         Ok(
-            match self.link.call("batch", vec![ns, key, statements]).await? {
+            match self
+                .link
+                .call(HostOp::Batch, vec![ns, key, statements])
+                .await?
+            {
                 Reply::Ok(Wire::List(results)) => Ok(results.into_iter().map(rows).collect()),
                 Reply::Ok(_) => Err(cell::Error::Failed("malformed host reply".into())),
                 Reply::Err { kind, message } => Err(cell_error(kind, message)),
@@ -315,7 +410,7 @@ impl cell::Host for State {
 impl State {
     async fn sql(
         &mut self,
-        op: &str,
+        op: HostOp,
         c: &cell::Address,
         sql: String,
         params: Vec<cell::Value>,
@@ -339,7 +434,11 @@ impl State {
 impl secrets::Host for State {
     async fn get(&mut self, name: String) -> wasmtime::Result<Result<String, secrets::Error>> {
         Ok(
-            match self.link.call("secret", vec![Wire::text(name)]).await? {
+            match self
+                .link
+                .call(HostOp::Secret, vec![Wire::text(name)])
+                .await?
+            {
                 Reply::Ok(wire) => Ok(string(wire)),
                 Reply::Err { kind, message } => Err(if kind == "not_granted" {
                     secrets::Error::NotGranted(message)
@@ -365,9 +464,13 @@ impl call::Host for State {
             headers(&request.headers),
             Wire::Bin(request.body),
         ];
-        Ok(match self.link.call("call", args).await? {
+        Ok(match self.link.call(HostOp::Call, args).await? {
             Reply::Ok(wire) => match parse_response(wire) {
-                Some((status, headers, body)) => Ok(call::Response {
+                Some(ParsedResponse {
+                    status,
+                    headers,
+                    body,
+                }) => Ok(call::Response {
                     status,
                     headers,
                     body,
@@ -405,7 +508,7 @@ impl alarms::Host for State {
             Wire::Int(at_ms),
             Wire::Bin(payload),
         ];
-        let reply = self.link.call("set_alarm", args).await?;
+        let reply = self.link.call(HostOp::SetAlarm, args).await?;
         Ok(unit(reply).map_err(|(denied, m)| {
             if denied {
                 alarms::Error::NotGranted(m)
@@ -422,7 +525,10 @@ impl alarms::Host for State {
     ) -> wasmtime::Result<Result<(), alarms::Error>> {
         let reply = self
             .link
-            .call("cancel_alarm", vec![Wire::text(namespace), Wire::text(key)])
+            .call(
+                HostOp::CancelAlarm,
+                vec![Wire::text(namespace), Wire::text(key)],
+            )
             .await?;
         Ok(unit(reply).map_err(|(denied, m)| {
             if denied {
@@ -442,7 +548,7 @@ impl jobs::Host for State {
     ) -> wasmtime::Result<Result<String, jobs::Error>> {
         let mut args = vec![Wire::text(&c.namespace), Wire::text(&c.key)];
         args.extend(job_args(&job));
-        self.job_call("enqueue", args).await
+        self.job_call(HostOp::Enqueue, args).await
     }
 
     async fn enqueue_batch(
@@ -464,7 +570,7 @@ impl jobs::Host for State {
         );
         let mut args = vec![Wire::text(&c.namespace), Wire::text(&c.key), statements];
         args.extend(job_args(&job));
-        self.job_call("enqueue_batch", args).await
+        self.job_call(HostOp::EnqueueBatch, args).await
     }
 }
 
@@ -473,9 +579,9 @@ fn job_args(job: &jobs::NewJob) -> Vec<Wire> {
         Wire::text(&job.kind),
         Wire::Bin(job.payload.clone()),
         option_int(job.scheduled_at_ms),
-        option_int(job.max_attempts.map(|n| n as i64)),
+        option_int(job.max_attempts.map(i64::from)),
         option_text(job.unique_key.clone()),
-        option_period(job.unique_period.clone()),
+        option_period(job.unique_period),
         option_text(job.idempotency_key.clone()),
     ]
 }
@@ -508,7 +614,7 @@ fn option_period(value: Option<jobs::UniquePeriod>) -> Wire {
 impl State {
     async fn job_call(
         &mut self,
-        op: &str,
+        op: HostOp,
         args: Vec<Wire>,
     ) -> wasmtime::Result<Result<String, jobs::Error>> {
         Ok(match self.link.call(op, args).await? {
@@ -530,7 +636,7 @@ impl sockets::Host for State {
     ) -> wasmtime::Result<Result<(), sockets::Error>> {
         let reply = self
             .link
-            .call("attach", vec![Wire::text(namespace), Wire::text(key)])
+            .call(HostOp::Attach, vec![Wire::text(namespace), Wire::text(key)])
             .await?;
         Ok(unit(reply).map_err(socket_error))
     }
@@ -542,7 +648,7 @@ impl sockets::Host for State {
         message: Vec<u8>,
     ) -> wasmtime::Result<Result<(), sockets::Error>> {
         let args = vec![Wire::text(namespace), Wire::text(key), Wire::Bin(message)];
-        let reply = self.link.call("send_to_cell", args).await?;
+        let reply = self.link.call(HostOp::SendToCell, args).await?;
         Ok(unit(reply).map_err(socket_error))
     }
 
@@ -556,7 +662,7 @@ impl sockets::Host for State {
         let reply = self
             .link
             .call(
-                "join_channel",
+                HostOp::JoinChannel,
                 vec![Wire::text(namespace), Wire::text(key), id],
             )
             .await?;
@@ -571,7 +677,7 @@ impl sockets::Host for State {
         let reply = self
             .link
             .call(
-                "leave_channel",
+                HostOp::LeaveChannel,
                 vec![Wire::text(namespace), Wire::text(key)],
             )
             .await?;
@@ -591,7 +697,7 @@ impl sockets::Host for State {
         let reply = self
             .link
             .call(
-                "publish",
+                HostOp::Publish,
                 vec![Wire::text(namespace), Wire::text(key), frame],
             )
             .await?;
@@ -606,21 +712,27 @@ impl sockets::Host for State {
         let reply = self
             .link
             .call(
-                "channel_members",
+                HostOp::ChannelMembers,
                 vec![Wire::text(namespace), Wire::text(key)],
             )
             .await?;
         Ok(match reply {
-            Reply::Ok(Wire::Tuple(mut t)) if t.len() == 2 => {
-                let ids = match t.pop() {
-                    Some(Wire::List(ids)) => ids.into_iter().map(string).collect(),
-                    _ => vec![],
-                };
-                let count = match t.pop() {
-                    Some(Wire::Int(n)) => n as u32,
-                    _ => 0,
-                };
-                Ok(sockets::Members { count, ids })
+            Reply::Ok(Wire::Tuple(items)) => {
+                let mut it = items.into_iter();
+                match (it.next(), it.next(), it.next()) {
+                    (Some(count_wire), Some(ids_wire), None) => {
+                        let count = match count_wire {
+                            Wire::Int(n) => u32::try_from(n).unwrap_or(0),
+                            _ => 0,
+                        };
+                        let ids = match ids_wire {
+                            Wire::List(ids) => ids.into_iter().map(string).collect(),
+                            _ => vec![],
+                        };
+                        Ok(sockets::Members { count, ids })
+                    }
+                    _ => Err(sockets::Error::Failed("bad reply".into())),
+                }
             }
             Reply::Ok(_) => Err(sockets::Error::Failed("bad reply".into())),
             Reply::Err { kind, message } => Err(socket_error((kind == "not_granted", message))),
@@ -659,4 +771,71 @@ pub fn link_jobs(l: &mut wasmtime::component::Linker<State>) -> wasmtime::Result
 
 pub fn link_sockets(l: &mut wasmtime::component::Linker<State>) -> wasmtime::Result<()> {
     sockets::add_to_linker::<State, HasSelf<State>>(l, |s| s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_reply_handles_valid_and_malformed_wires() {
+        assert_eq!(
+            parse_reply(Wire::Tuple(vec![Wire::atom("ok"), Wire::Int(7)])),
+            Reply::Ok(Wire::Int(7))
+        );
+        assert_eq!(
+            parse_reply(Wire::Tuple(vec![
+                Wire::atom("error"),
+                Wire::atom("not_granted"),
+                Wire::text("denied"),
+            ])),
+            Reply::Err {
+                kind: "not_granted".into(),
+                message: "denied".into(),
+            }
+        );
+        assert_eq!(parse_reply(Wire::Nil), malformed_reply());
+        assert_eq!(
+            parse_reply(Wire::Tuple(vec![Wire::atom("ok")])),
+            malformed_reply()
+        );
+        assert_eq!(
+            parse_reply(Wire::Tuple(vec![
+                Wire::atom("error"),
+                Wire::atom("failed"),
+                Wire::text("extra"),
+                Wire::Nil,
+            ])),
+            malformed_reply()
+        );
+    }
+
+    #[test]
+    fn parse_response_rejects_out_of_range_status_and_bad_shapes() {
+        let valid = Wire::Tuple(vec![
+            Wire::Int(200),
+            Wire::List(vec![Wire::Tuple(vec![
+                Wire::text("content-type"),
+                Wire::text("text/plain"),
+            ])]),
+            Wire::Bin(b"ok".to_vec()),
+        ]);
+        assert_eq!(
+            parse_response(valid),
+            Some(ParsedResponse {
+                status: 200,
+                headers: vec![("content-type".into(), "text/plain".into())],
+                body: b"ok".to_vec(),
+            })
+        );
+        for bad_status in [-1, i64::from(u16::MAX) + 1] {
+            let bad = Wire::Tuple(vec![
+                Wire::Int(bad_status),
+                Wire::List(vec![]),
+                Wire::Bin(vec![]),
+            ]);
+            assert_eq!(parse_response(bad), None);
+        }
+        assert_eq!(parse_response(Wire::Nil), None);
+    }
 }

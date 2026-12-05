@@ -18,7 +18,7 @@ use wasmtime_wasi_http::{
 };
 
 use crate::engine::Cpu;
-use crate::host::{self, parse_headers, Link, Reply};
+use crate::host::{self, parse_headers, HostOp, Link, ParsedResponse, Reply};
 use crate::stats;
 use crate::wire::Wire;
 
@@ -83,17 +83,17 @@ async fn send_outbound(
         .map_err(|_| HttpError::HttpRequestBodySize(None))?;
     let args = build_outbound_args(&parts, body);
     let reply = link
-        .call("http", args)
+        .call(HostOp::Http, args)
         .await
         .map_err(|e| HttpError::InternalError(Some(e.to_string())))?;
-    let (status, headers, body) = match reply {
+    let parsed = match reply {
         Reply::Ok(wire) => host::parse_response(wire).ok_or(HttpError::HttpProtocolError)?,
         Reply::Err { kind, .. } if kind == "not_granted" => {
             return Err(HttpError::HttpRequestDenied);
         }
         Reply::Err { .. } => return Err(HttpError::ConnectionRefused),
     };
-    let response = build_wasi_response(status, headers, body)?;
+    let response = build_wasi_response(parsed)?;
     let done: OutboundDone = Box::new(std::future::ready(Ok(())));
     Ok((response, done))
 }
@@ -123,15 +123,13 @@ fn build_outbound_args(parts: &http::request::Parts, body: Vec<u8>) -> Vec<Wire>
 }
 
 fn build_wasi_response(
-    status: u16,
-    headers: Vec<(String, String)>,
-    body: Vec<u8>,
+    parsed: ParsedResponse,
 ) -> wasmtime_wasi_http::Result<http::Response<WasiBody>> {
-    let mut builder = http::Response::builder().status(status);
-    for (n, v) in headers {
+    let mut builder = http::Response::builder().status(parsed.status);
+    for (n, v) in parsed.headers {
         builder = builder.header(n, v);
     }
-    let body: WasiBody = Full::new(Bytes::from(body))
+    let body: WasiBody = Full::new(Bytes::from(parsed.body))
         .map_err(|never| match never {})
         .boxed_unsync();
     builder.body(body).map_err(|_| HttpError::HttpProtocolError)
@@ -156,15 +154,9 @@ where
     Ok(out)
 }
 
-struct RawResponse {
-    status: u16,
-    headers: Vec<(String, String)>,
-    body: Vec<u8>,
-}
-
 type ResponseResult = Result<http::Response<HyperOutgoingBody>, ErrorCode>;
 type ResponseSlot = Arc<Mutex<Option<oneshot::Sender<ResponseResult>>>>;
-type Collected = Result<RawResponse, Failure>;
+type Collected = Result<ParsedResponse, Failure>;
 
 enum Failure {
     TooLarge,
@@ -189,7 +181,7 @@ async fn collect_response(rx: oneshot::Receiver<ResponseResult>, max: usize) -> 
         })
         .collect();
     let body = collect(body, max).await.map_err(|_| Failure::TooLarge)?;
-    Ok(RawResponse {
+    Ok(ParsedResponse {
         status: parts.status.as_u16(),
         headers,
         body,
@@ -291,7 +283,7 @@ pub async fn serve(
 
 fn encode_collected(collected: Collected) -> Wire {
     match collected {
-        Ok(RawResponse {
+        Ok(ParsedResponse {
             status,
             headers,
             body,
