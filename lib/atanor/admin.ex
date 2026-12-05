@@ -16,7 +16,7 @@ defmodule Atanor.Admin do
   defaults to `:admin` `:default_limit` (100) and is capped by `:max_limit`
   (1,000). The write endpoints are the node-gone hint, dead-letter
   retry/discard, operation create/pause/resume/continue/cancel/undo report and apply, migration
-  rehearsal start/cancel, the TLS certificate
+  rehearsal start/cancel, post-restore alarm index reconciliation (`POST /alarms/reconcile`), the TLS certificate
   reload of one listener, unfreezing a cell, flushing the OIDC key cache of the node (`POST /auth/keys/flush`) and draining the node
   (`POST /drain`, `GET /drain`); each is logged and emits
   `[:atanor, :admin, :action]`.
@@ -30,7 +30,7 @@ defmodule Atanor.Admin do
 
   alias Atanor.Admin.{Audit, Reason, Scope, Throttle, Tokens}
   alias Atanor.Auth.Keys
-  alias Atanor.{Deployments, Jobs, Manifest, Overview, Registry, Rehearsal, Sweeps}
+  alias Atanor.{Cell, Deployments, Jobs, Manifest, Overview, Registry, Rehearsal, Restore, Sweeps}
   alias Atanor.Deployments.{Head, Service, Versions}
   alias Atanor.HTTP.Deadline
   alias Atanor.Sweeps.Undo
@@ -132,6 +132,8 @@ defmodule Atanor.Admin do
 
   defp route(%{method: "POST", path_info: ["auth", "keys", "flush"]} = conn, name), do: flush_keys(conn, name)
 
+  defp route(%{method: "POST", path_info: ["alarms", "reconcile"]} = conn, name), do: reconcile_alarms(conn, name)
+
   defp route(%{method: "POST", path_info: ["listeners", listener, "reload-tls"]} = conn, name),
     do: reload_tls(conn, name, listener)
 
@@ -227,6 +229,78 @@ defmodule Atanor.Admin do
   defp flush_keys(conn, name) do
     action(conn, name, :flush_auth_keys, node())
     json(conn, 200, %{node: node(), flushed: Keys.flush(name)})
+  end
+
+  # Scans cells in the store (including asleep cells) and repairs missing `alarms/` index entries.
+  defp reconcile_alarms(conn, name) do
+    case read_optional_json(conn) do
+      {:ok, attrs, conn} ->
+        handle_reconcile_attrs(conn, name, attrs)
+
+      {:error, conn} ->
+        json(conn, 400, %{error: "invalid_json"})
+    end
+  end
+
+  defp handle_reconcile_attrs(conn, name, attrs) do
+    case parse_reconcile_opts(attrs) do
+      {:ok, opts} ->
+        action(conn, name, :reconcile_alarms, opts[:namespace] || :all)
+        run_reconcile_alarms(conn, name, opts)
+
+      {:error, :invalid_namespace} ->
+        json(conn, 400, %{error: "invalid_namespace"})
+
+      {:error, {:invalid, reason}} ->
+        json(conn, 400, %{error: "invalid_request", reason: reason})
+    end
+  end
+
+  defp run_reconcile_alarms(conn, name, opts) do
+    case Restore.reconcile_alarms(name, opts) do
+      {:ok, report} -> json(conn, 200, report)
+      {:error, :invalid_namespace} -> json(conn, 400, %{error: "invalid_namespace"})
+      {:error, {:store, reason}} -> store_unavailable(conn, reason)
+      {:error, reason} -> store_unavailable(conn, reason)
+    end
+  end
+
+  @reconcile_keys ~w(namespace concurrency page_size timeout_ms)
+
+  defp parse_reconcile_opts(attrs) do
+    with :ok <- reconcile_known_keys(attrs),
+         {:ok, namespace} <- reconcile_namespace(attrs["namespace"]),
+         {:ok, ints} <- reconcile_ints(attrs) do
+      opts = if(namespace, do: [namespace: namespace], else: []) ++ ints
+      {:ok, opts}
+    end
+  end
+
+  defp reconcile_known_keys(attrs) do
+    case Map.keys(attrs) -- @reconcile_keys do
+      [] -> :ok
+      unknown -> {:error, {:invalid, "unknown fields: #{Enum.join(unknown, ", ")}"}}
+    end
+  end
+
+  defp reconcile_namespace(nil), do: {:ok, nil}
+
+  defp reconcile_namespace(ns) do
+    case Cell.validate_namespace(ns) do
+      :ok -> {:ok, ns}
+      {:error, :invalid_namespace} -> {:error, :invalid_namespace}
+    end
+  end
+
+  defp reconcile_ints(attrs) do
+    Enum.reduce_while([:concurrency, :page_size, :timeout_ms], {:ok, []}, fn key, {:ok, acc} ->
+      case Map.fetch(attrs, Atom.to_string(key)) do
+        :error -> {:cont, {:ok, acc}}
+        {:ok, nil} -> {:cont, {:ok, acc}}
+        {:ok, n} when is_integer(n) and n > 0 -> {:cont, {:ok, [{key, n} | acc]}}
+        {:ok, _} -> {:halt, {:error, {:invalid, "#{key} must be a positive integer"}}}
+      end
+    end)
   end
 
   # New certificates for one listener; a failed load keeps the previous one (design §7.3).
@@ -869,17 +943,25 @@ defmodule Atanor.Admin do
 
   defp read_json(conn) do
     case read_body(conn, length: 1_000_000) do
-      {:ok, body, conn} ->
-        case Jason.decode(body) do
-          {:ok, attrs} when is_map(attrs) -> {:ok, attrs, conn}
-          _ -> {:error, conn}
-        end
+      {:ok, body, conn} -> decode_json_map(body, conn)
+      {:more, _body, conn} -> {:error, conn}
+      {:error, _reason} -> {:error, conn}
+    end
+  end
 
-      {:more, _body, conn} ->
-        {:error, conn}
+  defp read_optional_json(conn) do
+    case read_body(conn, length: 1_000_000) do
+      {:ok, "", conn} -> {:ok, %{}, conn}
+      {:ok, body, conn} -> decode_json_map(body, conn)
+      {:more, _body, conn} -> {:error, conn}
+      {:error, _reason} -> {:error, conn}
+    end
+  end
 
-      {:error, _reason} ->
-        {:error, conn}
+  defp decode_json_map(body, conn) do
+    case Jason.decode(body) do
+      {:ok, attrs} when is_map(attrs) -> {:ok, attrs, conn}
+      _ -> {:error, conn}
     end
   end
 

@@ -19,7 +19,7 @@ The command comes with the release, so there is nothing to build. Pick one:
   [README](../README.md#install) lists, and no Erlang.
 
 Both run these commands: `login`, `logout`, `deploy`, `activate`, `rollback`, `status`, `versions`,
-`drain` and `token`. The published image pulls without a login. For your own build
+`drain`, `alarms` and `token`. The published image pulls without a login. For your own build
 ([README](../README.md#install)), use `atanor:local` in place of `ghcr.io/this-is-npc/atanor`.
 
 ```sh
@@ -188,6 +188,21 @@ hello: active fa48567b0c8764bf0121aa6a9f0d7b40626820cfcccc8d9e5033aaa41e605c8f, 
 versions, oldest first:
   fa48567b0c8764bf0121aa6a9f0d7b40626820cfcccc8d9e5033aaa41e605c8f  active    native  460 bytes  2026-11-01T20:59:01.810542Z  by token ci-hello (atn_9d07e7f2c249e1dc21a5435d)
   d497f86a3e8810a9ac08e17caeff25d2f0397b950c3537fb77b8f438278197ef  -         native  506 bytes  2026-11-01T20:59:08.731543Z  by token ci-hello (atn_9d07e7f2c249e1dc21a5435d)
+```
+
+### atanor alarms reconcile
+
+Scans cells in the store (including asleep cells) and recreates missing `alarms/` index entries for both `@jobs`
+and `set_alarm` rows, for example after restoring a copy of a live bucket (`POST /alarms/reconcile`). Needs
+`cluster:admin`. Exits 1 when any cell could not be reconciled.
+
+| Option | Meaning |
+| --- | --- |
+| `--namespace NAMESPACE` | Reconcile only cells in this namespace. |
+
+```text
+$ atanor alarms reconcile
+reconciled alarms: 3 cells scanned, 2 alarms checked, 2 repaired, 0 jobs rearmed
 ```
 
 ### atanor token create NAME --scope SCOPE

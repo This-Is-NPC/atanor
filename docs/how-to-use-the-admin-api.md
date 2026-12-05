@@ -526,6 +526,29 @@ Every write is logged and emits `[:atanor, :admin, :action]`.
     `Atanor.Auth.Keys.flush(MyApp.Atanor)`. How the keys are cached is in
     [how-to-protect-a-route-with-oidc.md](how-to-protect-a-route-with-oidc.md).
 
+15. Reconcile missing `alarms/` index entries for asleep cells after restoring
+    a copy of a live bucket. `POST /alarms/reconcile` scans cells in the store
+    without waking healthy live cells and recreates missing `alarms/` index
+    entries for both `@jobs` and worker `set_alarm` rows. Pass an optional JSON
+    body with `"namespace"` (restrict to one namespace), `"concurrency"`,
+    `"page_size"` or `"timeout_ms"`. Needs `cluster:admin`. The same as
+    `atanor alarms reconcile` ([cli.md](cli.md)).
+
+    ```sh
+    curl -s -X POST -H "authorization: Bearer $ADMIN_TOKEN" localhost:4001/alarms/reconcile
+    curl -s -X POST -H "authorization: Bearer $ADMIN_TOKEN" -H "content-type: application/json" \
+      -d '{"namespace":"rooms"}' localhost:4001/alarms/reconcile
+    ```
+
+    ```json
+    {"alarms_checked":2,"alarms_repaired":2,"cells_scanned":3,"errors":[],"jobs_rearmed":0}
+    ```
+
+    An invalid namespace is 400 `invalid_namespace`; invalid or unknown fields
+    are 400 `invalid_request`. The action is logged and emits
+    `[:atanor, :admin, :action]` with `action: :reconcile_alarms`. See
+    [how-to-operate-atanor.md](how-to-operate-atanor.md#restore-from-a-copy-of-a-live-bucket).
+
 ## Troubleshooting
 
 - **401 with the right token.** The header must be exactly `authorization:

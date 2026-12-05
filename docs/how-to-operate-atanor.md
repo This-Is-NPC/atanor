@@ -159,10 +159,11 @@ named volumes you mounted (`docker volume ls`, then `docker volume rm`): `docker
 
 - **A copy taken after every node drained is consistent.** `POST /drain` on each node hands every cell back and
   stops the node. Copy, then start the nodes. It needs a window without service.
-- **A copy taken while nodes serve restores the data, and can leave jobs and alarms that never fire.** The cells
-  restore to a consistent prefix. The index of wake-ups under `alarms/` is copied at another moment than the cells,
-  so a cell can come back with a pending job and no index entry. Use it only with the repair below. The defect is in
-  [known-limitations.md](known-limitations.md#pending-jobs-stay-stuck-in-a-restored-cell-that-gets-no-new-job).
+- **A copy taken while nodes serve restores the data, and needs alarm-index reconciliation for asleep cells.**
+  The cells restore to a consistent prefix. Because the wake-up index under `alarms/` and the cells are copied at
+  different moments, a cell can come back with a pending job or `set_alarm` row whose index object is missing.
+  Cells that wake reconcile overdue alarms automatically; run the post-restore reconciliation below to repair
+  asleep cells as well.
 
 ### Test data
 
@@ -276,39 +277,46 @@ deployment: it reads the worker from the restored bucket. The order of a real re
 one node, check, then the other nodes.
 
 **Live copy.** Copying while the node serves gives cells that restore to a consistent prefix of their writes.
-The index of wake-ups is copied at another moment, so jobs may not run after the restore. Restore the copy as
-above, then check the cell as in
-[Restore from a copy of a live bucket](#restore-from-a-copy-of-a-live-bucket).
+The index of wake-ups under `alarms/` is copied at another moment, so reconcile it after starting a node on the
+restored bucket as in [Restore from a copy of a live bucket](#restore-from-a-copy-of-a-live-bucket).
 
 #### Restore from a copy of a live bucket
 
-A cell restored from a live copy can keep `pending` jobs that never run. The defect, and the cases it covers, are
-in [known-limitations.md](known-limitations.md#pending-jobs-stay-stuck-in-a-restored-cell-that-gets-no-new-job).
-Check the cell:
+A cell restored from a live copy can hold `_atanor_alarms` rows (for both `@jobs` and worker `set_alarm` alarms)
+whose index objects under `alarms/` are absent from the copy.
+
+- **Awake cells self-heal on wake.** When a cell wakes, Atanor inspects its local `_atanor_alarms` and
+  `_atanor_jobs` tables. If an alarm row is already overdue beyond `alarms.timeout_ms`, or if pending/running jobs
+  exist without an armed `@jobs` row, Atanor recreates the missing `alarms/` index entry automatically (healthy
+  wakes perform zero extra store requests).
+- **Asleep cells recover via reconciliation.** Cells that receive no traffic after the restore stay asleep until
+  their alarm index entry exists. Run reconciliation once a node is serving the restored bucket:
+
+```sh
+atanor alarms reconcile
+```
+
+Or through the admin API (pass `{"namespace":"rooms"}` or `--namespace rooms` to scope to one namespace):
+
+```sh
+curl -s -X POST -H "authorization: Bearer $TOKEN" "$ADMIN/alarms/reconcile"
+```
+
+```json
+{"alarms_checked":3,"alarms_repaired":3,"cells_scanned":3,"errors":[],"jobs_rearmed":0}
+```
+
+Reconciliation lists cells from the store, inspects temporary restored copies without waking healthy live cells,
+and writes back any missing `alarms/` index objects for both `@jobs` and `set_alarm` rows (overdue and future).
+Verify that pending jobs finish and alarms fire:
 
 ```sh
 curl -s -H "host: scoreboard.localhost" http://127.0.0.1:4020/rooms/alpha | jq -c '{last_seq,ranked_through}'
 curl -s -H "authorization: Bearer $TOKEN" "$ADMIN/jobs/rooms/alpha?limit=500" | jq -c '[.jobs[]|.state]|group_by(.)|map({(.[0]):length})|add'
 ```
 
-When the jobs ran, `ranked_through` equals `last_seq`, and no job is `pending` or `running`. Otherwise, the cell's
-table of wake-ups has a row whose index object under `alarms/` is missing from the copy. A new enqueue to the cell
-puts the object back once the wake is overdue by more than `alarms.timeout_ms`; a cell that gets no enqueue needs
-the repair below.
-
-**Repair.** Put an object at the key of the missing entry. Read the row from a copy of the cell: the table `_atanor_alarms` of the cell's SQLite database, read with
-`sqlite3` on a copy of the file. Then build the key `alarms/<minute, 10 digits>/<at_ms, 15 digits>/<shard>/@jobs/<namespace>.<key>/<nonce>`
-(`minute` is `at_ms / 60000`, `at_ms` is padded with zeros, `shard` is `:erlang.phash2("<namespace>.<key>", 64)`;
-the body is the time in milliseconds), and write it:
-
-```sh
-curl -sS -o /dev/null -w '%{http_code}\n' --aws-sigv4 aws:amz:us-east-1:s3 --user "$(cat atanor-secrets/access_key):$(cat atanor-secrets/secret_key)" -X PUT \
-  --data "$(date +%s%3N)" "http://127.0.0.1:8333/atanor/atanor/alarms/0029913504/001794810284506/61/%40jobs/rooms.delta/3bd2283b"
-sleep 8; curl -s -H "host: scoreboard.localhost" http://127.0.0.1:4030/rooms/delta | jq -c '{last_seq,ranked_through}'
-```
-
-Expected: `200` from the PUT, then `ranked_through` equal to `last_seq`. (`%40` is `@`: S3 signs the encoded path.)
-`set_alarm` alarms use the same index; the known limitation has the details. Prefer a copy taken after `POST /drain`.
+Expected: `ranked_through` equals `last_seq`, and no job remains `pending` or `running`. Prefer a copy taken after
+`POST /drain` when a maintenance window is acceptable.
 
 ### Keep the copy safe
 

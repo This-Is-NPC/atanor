@@ -11,6 +11,7 @@ defmodule Atanor.Alarms.Scheduler do
   require Logger
 
   alias Atanor.Alarms
+  alias Atanor.Jobs.Reconcile
 
   @scope Atanor.PG
 
@@ -21,8 +22,11 @@ defmodule Atanor.Alarms.Scheduler do
 
   @impl true
   def init(config) do
+    Process.flag(:trap_exit, true)
+
     case Alarms.ensure_shards(config) do
       :ok ->
+        :ok = Reconcile.attach_wake(config.name)
         :pg.join(@scope, Alarms.group(config.prefix), self())
         Process.send_after(self(), :tick, config.alarms.tick_ms)
         {:ok, config}
@@ -30,6 +34,11 @@ defmodule Atanor.Alarms.Scheduler do
       {:error, reason} ->
         {:stop, reason}
     end
+  end
+
+  @impl true
+  def terminate(_reason, config) do
+    Reconcile.detach_wake(config.name)
   end
 
   @impl true

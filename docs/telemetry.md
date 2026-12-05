@@ -256,6 +256,7 @@ unbound).
 | `[:atanor, :ws, :disconnect]` | `duration` | as above, plus `reason` (the WebSock terminate reason) |
 | `[:atanor, :alarm, :fired]` | `duration` (claim to acknowledgment, including the handler) | `worker`, `deployment`, `cell` (here the cell id, `<namespace>.<key>`), `attempt` |
 | `[:atanor, :alarm, :failed]` | `duration` | `worker`, `cell`, `reason`, `final` (`true` when the alarm was dropped after `max_attempts`); `deployment` and `attempt` are present unless the firing was killed at `timeout_ms` (then `reason` is `:timeout`) |
+| `[:atanor, :alarm, :reconciled]` | `repaired`, `rearmed` (and for `source: :restore`: `cells_scanned`, `alarms_checked`, `errors`) | `instance`, `source` (`:wake` or `:restore`), `cell` (for `:wake`), `namespace` (for `:restore`), `node` |
 
 TCP events come from the connection process, WebSocket events from the socket
 process and alarm events from the alarm task. Ranch listeners emit the same

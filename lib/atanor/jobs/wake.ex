@@ -224,12 +224,7 @@ defmodule Atanor.Jobs.Wake do
   defp heal_index(instance, config, id, now, at, nonce) do
     _ =
       if at <= now - config.alarms.timeout_ms do
-        store = Store.handle(instance)
-        key = Alarms.index_key(at, @jobs_worker, id, config.alarms.shards, nonce)
-
-        if Store.head(store, key) == {:error, :not_found} do
-          Alarms.put_index(store, config, at, @jobs_worker, id, nonce)
-        end
+        Alarms.heal_index(Store.handle(instance), config, id, at, @jobs_worker, nonce)
       end
 
     :ok
@@ -237,14 +232,11 @@ defmodule Atanor.Jobs.Wake do
 
   defp current_alarm(tx) do
     case Tx.query(tx, "SELECT at_ms, payload FROM _atanor_alarms WHERE worker = ?", [@jobs_worker]) do
-      {:ok, %{rows: [[at, nonce]]}} -> {at, normalize_nonce(nonce)}
+      {:ok, %{rows: [[at, nonce]]}} -> {at, Alarms.row_nonce(@jobs_worker, nonce)}
       {:ok, %{rows: []}} -> nil
       {:error, reason} -> if Record.no_table?(reason), do: nil, else: Tx.rollback(tx, reason)
     end
   end
-
-  defp normalize_nonce(nonce) when nonce in [nil, ""], do: nil
-  defp normalize_nonce(nonce), do: nonce
 
   defp next_wake(tx, now, delay) do
     {:ok, %{rows: [[pending]]}} =
