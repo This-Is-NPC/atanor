@@ -113,7 +113,7 @@ defmodule Atanor.Test.ReshardWorker do
 
   @doc false
   def handle_shard_gate(_event, _measurements, meta, %{test_pid: test_pid, handler_id: handler_id}) do
-    :telemetry.detach(handler_id)
+    _ = :telemetry.detach(handler_id)
     send(test_pid, {:reshard_shard_gate, self(), meta})
 
     receive do
