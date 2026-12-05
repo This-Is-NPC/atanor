@@ -226,6 +226,9 @@ defmodule Atanor.Config do
     max_moves: 1,
     move_timeout_ms: 15_000,
     release_deadline_ms: nil,
+    pre_warm: true,
+    pre_compact: true,
+    pre_warm_timeout_ms: nil,
     stale_ms: 5_000,
     max_tracked: 100,
     move: true,
@@ -443,7 +446,9 @@ defmodule Atanor.Config do
       script_timeout_ms: :positive,
       max_result_rows: :positive,
       max_result_bytes: :positive,
-      max_concurrent_statements: :positive
+      max_concurrent_statements: :positive,
+      orphan_frames: :orphan_frames,
+      locking_mode: :locking_mode
     ],
     awake: [
       max_cells: :positive,
@@ -454,9 +459,15 @@ defmodule Atanor.Config do
       cache_kib: :positive,
       max_bytes: :positive_or_nil,
       idle_cache_after_ms: :positive_or_nil,
+      idle_close_after_ms: :positive_or_nil,
       idle_cache_kib: :non_negative,
+      lookaside_bytes: :non_negative_or_nil,
+      lookaside_count: :non_negative_or_nil,
       idle_gc: :boolean,
-      track_bytes: :boolean
+      track_bytes: :boolean,
+      cell_cache_kib_max: :positive_or_nil,
+      cell_idle_timeout_ms_min: :positive_or_nil,
+      cell_idle_timeout_ms_max: :positive_or_nil
     ],
     wal: [
       checkpoint_bytes: :positive,
@@ -471,8 +482,11 @@ defmodule Atanor.Config do
       concurrency: :positive,
       batch_bytes: :positive,
       miss_pages: :positive,
+      verify_bytes: :non_negative,
       verify_reads: :boolean,
-      verify_writes: :boolean
+      verify_writes: :boolean,
+      page_sidecar: :boolean,
+      mode: :lazy_restore_mode
     ],
     compaction: [
       hold_bytes: :non_negative,
@@ -500,6 +514,13 @@ defmodule Atanor.Config do
     linger_ms: :non_negative,
     stop_publish_ms: :non_negative,
     retention_ms: :positive_or_nil,
+    cleanup: :feed_cleanup,
+    cleanup_after_ms: :positive,
+    cleanup_rows: :positive_or_nil,
+    hand_over_rows: :positive_or_nil,
+    hand_over: :hand_over,
+    reader_cache_kib: :positive_or_nil,
+    reader_close: :reader_close,
     tables: :tables,
     other_tables: :other_tables,
     max_object_bytes: :positive
@@ -513,10 +534,15 @@ defmodule Atanor.Config do
   # The clock and the skew margin of the leases are those of the Alambique instance.
   @alambique_clock {Alambique.Clock.System, nil}
   @alambique_skew_margin_ms 2_000
+  @alambique_lease_ttl_ms 30_000
+  @alambique_lease_renew_jitter 0.1
   # Alambique's defaults, for the checks of `awake:` against them.
+  @alambique_presets [:high_density, :low_latency, :low_memory]
   @alambique_idle_timeout_ms 300_000
   @alambique_cache_kib 512
   @alambique_idle_cache_kib 64
+  @alambique_lookaside_bytes 512
+  @alambique_lookaside_count 16
 
   @doc "The clock the cells' leases use: `{module, config}`."
   @spec lease_clock(t) :: {module, term}
@@ -561,7 +587,12 @@ defmodule Atanor.Config do
     {alambique, awake_source} = awake_budget(Keyword.get(opts, :alambique, []), memory)
     alambique = wake_budget(alambique, memory)
     disk = disk!(opts[:disk], opts[:data_dir])
-    alambique = Atanor.Disk.alambique_options(alambique, disk.budget, disk.sample_ms)
+
+    alambique =
+      if Keyword.get(alambique, :disk_budget_bytes) != nil,
+        do: alambique,
+        else: Atanor.Disk.alambique_options(alambique, disk.budget, disk.sample_ms)
+
     user_feed = Keyword.get(Keyword.get(opts, :alambique, []), :feed, [])
 
     check!(
@@ -748,27 +779,32 @@ defmodule Atanor.Config do
   end
 
   # `awake: [max_bytes:]` is the operator's when given (nil: no ceiling); else it follows the memory limit and
-  # the working set now, at boot, before any cell is awake.
+  # the working set now, at boot, before any cell is awake. An explicit `memory_budget_bytes` leaves derivation
+  # to Alambique's budget layer.
   defp awake_budget(alambique, memory) do
-    awake = Keyword.get(alambique, :awake, [])
+    if Keyword.get(alambique, :memory_budget_bytes) != nil do
+      {alambique, :option}
+    else
+      awake = Keyword.get(alambique, :awake, [])
 
-    baseline =
-      case Atanor.Memory.working_set(memory) do
-        {:ok, bytes} -> bytes
-        :error -> nil
+      baseline =
+        case Atanor.Memory.working_set(memory) do
+          {:ok, bytes} -> bytes
+          :error -> nil
+        end
+
+      case Atanor.Memory.awake_max_bytes(memory, Keyword.fetch(awake, :max_bytes), baseline) do
+        {max_bytes, source} when source in [:limit_bytes, :cgroup] ->
+          {Keyword.put(alambique, :awake, Keyword.put(awake, :max_bytes, max_bytes)), source}
+
+        {_, source} ->
+          {alambique, source}
       end
-
-    case Atanor.Memory.awake_max_bytes(memory, Keyword.fetch(awake, :max_bytes), baseline) do
-      {max_bytes, source} when source in [:limit_bytes, :cgroup] ->
-        {Keyword.put(alambique, :awake, Keyword.put(awake, :max_bytes, max_bytes)), source}
-
-      {_, source} ->
-        {alambique, source}
     end
   end
 
   # The wakes in flight are bounded by the headroom above the refuse mark (`Atanor.Memory.wake_limits/1`);
-  # each option the operator gave stays.
+  # each option the operator gave stays. An explicit `memory_budget_bytes` leaves `max_wakes` to Alambique.
   defp wake_budget(alambique, memory) do
     case Atanor.Memory.wake_budget(memory) do
       nil ->
@@ -781,9 +817,12 @@ defmodule Atanor.Config do
             edge -> Atanor.Memory.wake_limits(budget, edge)
           end
 
-        alambique
-        |> put_missing(:awake, :max_wakes, limits.max_wakes)
-        |> put_missing(:restore, :max_inflight_bytes, limits.max_inflight_bytes)
+        alambique =
+          if Keyword.get(alambique, :memory_budget_bytes) != nil,
+            do: alambique,
+            else: put_missing(alambique, :awake, :max_wakes, limits.max_wakes)
+
+        put_missing(alambique, :restore, :max_inflight_bytes, limits.max_inflight_bytes)
     end
   end
 
@@ -1093,6 +1132,22 @@ defmodule Atanor.Config do
   # The options of the Alambique instance that Atanor relies on are checked at start, so a mistake is not
   # found by the first cell.
   defp alambique_opts!(opts) do
+    preset = Keyword.get(opts, :preset)
+
+    check!(
+      is_nil(preset) or preset in @alambique_presets,
+      ":alambique :preset must be nil or one of #{inspect(@alambique_presets)}"
+    )
+
+    for key <- [:memory_budget_bytes, :disk_budget_bytes] do
+      value = Keyword.get(opts, key)
+
+      check!(
+        is_nil(value) or positive_integer?(value),
+        ":alambique #{inspect(key)} must be nil or a positive integer"
+      )
+    end
+
     check!(
       positive_integer?(Keyword.get(opts, :idle_timeout_ms, 1)),
       ":alambique :idle_timeout_ms must be a positive integer"
@@ -1107,6 +1162,8 @@ defmodule Atanor.Config do
     )
 
     registry!(Keyword.get(opts, :registry, false), Keyword.get(opts, :skew_margin_ms, @alambique_skew_margin_ms))
+    cell_options!(opts)
+    encryption!(Keyword.get(opts, :encryption, false))
 
     for {name, kinds} <- @alambique_limits do
       case Keyword.get(opts, name, []) do
@@ -1114,8 +1171,6 @@ defmodule Atanor.Config do
         group -> alambique_group!(name, group, kinds)
       end
     end
-
-    idle_cache!(opts)
 
     # Atanor reads the change feed (tailer, subscriptions, rewind markers), so it cannot be turned off.
     # Zero turns holding off; `linger_ms: 0` never waits and `stop_publish_ms: 0` publishes nothing at a stop.
@@ -1125,12 +1180,148 @@ defmodule Atanor.Config do
     check!(Keyword.keyword?(feed), ":alambique :feed must be a keyword list")
     alambique_group!(:feed, Keyword.take(feed, Keyword.keys(@alambique_feed_limits)), @alambique_feed_limits)
     feed_linger!(Keyword.merge(@feed_groups, feed))
+
+    effective = merge_alambique_layers(preset_opts(preset), opts)
+    awake_cross!(effective)
+    sql_locking!(effective, feed)
+    feed_cross!(feed, effective)
   end
 
-  # A shrink at or after the hibernation never happens, and a shrunk cache must be smaller than the full one.
-  defp idle_cache!(opts) do
+  defp preset_opts(nil), do: []
+
+  defp preset_opts(:high_density) do
+    [
+      idle_timeout_ms: 60_000,
+      awake: [
+        cache_kib: 256,
+        idle_cache_after_ms: 15_000,
+        idle_cache_kib: 32,
+        idle_close_after_ms: 45_000,
+        idle_gc: true
+      ],
+      lazy_restore: [mode: :ranged]
+    ]
+  end
+
+  defp preset_opts(:low_latency) do
+    [
+      idle_timeout_ms: 600_000,
+      awake: [cache_kib: 2_048, idle_cache_after_ms: nil, idle_close_after_ms: nil],
+      pipeline_depth: 12,
+      lazy_restore: false
+    ]
+  end
+
+  defp preset_opts(:low_memory) do
+    [
+      idle_timeout_ms: 30_000,
+      awake: [
+        cache_kib: 128,
+        idle_cache_after_ms: 5_000,
+        idle_cache_kib: 16,
+        idle_close_after_ms: 15_000,
+        idle_gc: true,
+        max_cells: 2_000,
+        max_wakes: 32
+      ],
+      lazy_restore: [mode: :ranged]
+    ]
+  end
+
+  defp merge_alambique_layers([], opts), do: opts
+
+  defp merge_alambique_layers(base, override) do
+    Keyword.merge(base, override, fn _key, a, b ->
+      if Keyword.keyword?(a) and Keyword.keyword?(b), do: Keyword.merge(a, b), else: b
+    end)
+  end
+
+  defp cell_options!(opts) do
+    cell_options = Keyword.get(opts, :cell_options)
+    check_cell_options_mfa!(cell_options)
+
+    timeout = Keyword.get(opts, :cell_options_timeout_ms)
+
+    check!(
+      is_nil(timeout) or positive_integer?(timeout),
+      ":alambique :cell_options_timeout_ms must be nil or a positive integer"
+    )
+
+    if cell_options != nil and is_integer(timeout) do
+      ttl = Keyword.get(opts, :lease_ttl_ms, @alambique_lease_ttl_ms)
+      jitter = Keyword.get(opts, :lease_renew_jitter, @alambique_lease_renew_jitter)
+
+      if positive_integer?(ttl) and is_number(jitter) and jitter >= 0 and jitter <= 0.5 do
+        base = div(ttl, 3)
+        floor = base - trunc(base * jitter)
+
+        check!(
+          timeout < floor,
+          ":alambique :cell_options_timeout_ms must be less than the lease renewal interval"
+        )
+      end
+    end
+
+    invalid = Keyword.get(opts, :cell_options_invalid, :fallback)
+
+    check!(
+      invalid in [:fallback, :refuse],
+      ":alambique :cell_options_invalid must be :fallback or :refuse"
+    )
+  end
+
+  defp check_cell_options_mfa!(nil), do: :ok
+
+  defp check_cell_options_mfa!({mod, fun}) when is_atom(mod) and is_atom(fun),
+    do: check_cell_options_mfa!({mod, fun, []})
+
+  defp check_cell_options_mfa!({mod, fun, args}) when is_atom(mod) and is_atom(fun) and is_list(args) do
+    arity = 1 + length(args)
+
+    check!(
+      Code.ensure_loaded?(mod) and function_exported?(mod, fun, arity),
+      ":alambique :cell_options #{inspect(mod)}.#{fun}/#{arity} must be exported"
+    )
+  end
+
+  defp check_cell_options_mfa!(_),
+    do:
+      raise(ArgumentError, ":alambique :cell_options must be nil, {module, function} or {module, function, extra_args}")
+
+  defp encryption!(false), do: :ok
+  defp encryption!(nil), do: :ok
+
+  defp encryption!(opts) do
+    check!(Keyword.keyword?(opts), ":alambique :encryption must be false, nil or a keyword list")
+
+    case Keyword.keys(opts) -- [:provider, :allow_plaintext] do
+      [] -> :ok
+      unknown -> raise ArgumentError, ":alambique :encryption has no option #{inspect(unknown)}"
+    end
+
+    case Keyword.get(opts, :provider) do
+      {mod, _cfg} when is_atom(mod) and mod != nil ->
+        check!(
+          Code.ensure_loaded?(mod) and function_exported?(mod, :fetch_key, 2) and function_exported?(mod, :fetch_key, 3),
+          ":alambique :encryption :provider module #{inspect(mod)} must implement Alambique.KeyProvider"
+        )
+
+      nil ->
+        raise ArgumentError, ":alambique :encryption :provider is required as {module, config}"
+
+      _other ->
+        raise ArgumentError, ":alambique :encryption :provider must be {module, config}"
+    end
+
+    allow_plaintext = Keyword.get(opts, :allow_plaintext, true)
+    check!(is_boolean(allow_plaintext), ":alambique :encryption :allow_plaintext must be true or false")
+  end
+
+  # Cross-option checks for `:awake`: idle cache shrink, idle connection close, SQLite lookaside and per-cell clamps.
+  defp awake_cross!(opts) do
     awake = Keyword.get(opts, :awake, [])
     after_ms = awake[:idle_cache_after_ms]
+    close_ms = awake[:idle_close_after_ms]
     idle_timeout = Keyword.get(opts, :idle_timeout_ms, @alambique_idle_timeout_ms)
     kib = Keyword.get(awake, :idle_cache_kib, @alambique_idle_cache_kib)
     cache = Keyword.get(awake, :cache_kib, @alambique_cache_kib)
@@ -1144,6 +1335,104 @@ defmodule Atanor.Config do
       is_nil(after_ms) or kib < cache,
       ":alambique :awake :idle_cache_kib (#{kib}) must be less than :cache_kib (#{cache})"
     )
+
+    check!(
+      is_nil(close_ms) or close_ms < idle_timeout,
+      ":alambique :awake :idle_close_after_ms (#{close_ms}) must be less than :idle_timeout_ms (#{idle_timeout})"
+    )
+
+    check!(
+      not (is_integer(close_ms) and is_integer(after_ms)) or close_ms > after_ms,
+      ":alambique :awake :idle_close_after_ms (#{close_ms}) must be greater than :idle_cache_after_ms (#{after_ms})"
+    )
+
+    lookaside_bytes = Keyword.get(awake, :lookaside_bytes, @alambique_lookaside_bytes)
+    lookaside_count = Keyword.get(awake, :lookaside_count, @alambique_lookaside_count)
+
+    if message = Alambique.Config.lookaside_error(lookaside_bytes, lookaside_count) do
+      raise ArgumentError, ":alambique #{message}"
+    end
+
+    cell_limits!(opts, awake, cache, idle_timeout)
+  end
+
+  defp cell_limits!(opts, awake, cache, idle_timeout) do
+    kib_max = awake[:cell_cache_kib_max]
+    idle_min = awake[:cell_idle_timeout_ms_min]
+    idle_max = awake[:cell_idle_timeout_ms_max]
+
+    max_bytes =
+      case Keyword.fetch(awake, :max_bytes) do
+        {:ok, bytes} -> bytes
+        :error -> with bytes when is_integer(bytes) <- opts[:memory_budget_bytes], do: max(div(bytes * 70, 100), 1)
+      end
+
+    check!(
+      is_nil(kib_max) or cache <= kib_max,
+      ":alambique :awake :cache_kib must not exceed :cell_cache_kib_max"
+    )
+
+    check!(
+      is_nil(kib_max) or is_nil(max_bytes) or kib_max * 1024 <= max_bytes,
+      ":alambique :awake :cell_cache_kib_max must fit in :max_bytes"
+    )
+
+    check!(
+      is_nil(idle_min) or is_nil(idle_max) or idle_min <= idle_max,
+      ":alambique :awake :cell_idle_timeout_ms_min must not exceed :cell_idle_timeout_ms_max"
+    )
+
+    check!(
+      (is_nil(idle_min) or idle_timeout >= idle_min) and (is_nil(idle_max) or idle_timeout <= idle_max),
+      ":alambique :idle_timeout_ms must be within :awake :cell_idle_timeout_ms_min and _max"
+    )
+  end
+
+  defp sql_locking!(opts, feed) do
+    sql = Keyword.get(opts, :sql, [])
+    awake = Keyword.get(opts, :awake, [])
+
+    if sql[:locking_mode] == :exclusive do
+      check!(
+        feed[:hand_over] != :sender,
+        ":alambique :sql :locking_mode :exclusive does not work with :feed hand_over: :sender"
+      )
+
+      check!(
+        Keyword.get(opts, :lazy_restore, []) == false,
+        ":alambique :sql :locking_mode :exclusive needs :lazy_restore false"
+      )
+
+      check!(
+        is_nil(awake[:idle_close_after_ms]),
+        ":alambique :awake :idle_close_after_ms does not work with :sql locking_mode: :exclusive"
+      )
+    end
+  end
+
+  defp feed_cross!(feed, effective) do
+    hand_over = Keyword.get(feed, :hand_over, :cell)
+
+    if hand_over != :sender do
+      check!(
+        is_nil(feed[:reader_cache_kib]),
+        ":alambique :feed :reader_cache_kib applies only with hand_over: :sender"
+      )
+
+      check!(
+        is_nil(feed[:reader_close]),
+        ":alambique :feed :reader_close applies only with hand_over: :sender"
+      )
+    end
+
+    if Keyword.has_key?(feed, :cleanup_after_ms) do
+      idle_timeout = Keyword.get(effective, :idle_timeout_ms, @alambique_idle_timeout_ms)
+
+      check!(
+        feed[:cleanup_after_ms] < idle_timeout,
+        ":alambique :feed :cleanup_after_ms must be less than :idle_timeout_ms"
+      )
+    end
   end
 
   # A lingering sender holds batches the feed's window has not seen yet, so `linger_ms` must stay well below
@@ -1205,9 +1494,16 @@ defmodule Atanor.Config do
   defp limit?(:positive, value), do: is_integer(value) and value >= 1
   defp limit?(:non_negative, value), do: is_integer(value) and value >= 0
   defp limit?(:positive_or_nil, value), do: is_nil(value) or limit?(:positive, value)
+  defp limit?(:non_negative_or_nil, value), do: is_nil(value) or limit?(:non_negative, value)
   defp limit?(:ratio, value), do: is_number(value) and value > 0
   defp limit?(:boolean, value), do: is_boolean(value)
   defp limit?(:other_tables, value), do: value in [:capture, :skip]
+  defp limit?(:orphan_frames, value), do: value in [:stop, :replicate]
+  defp limit?(:locking_mode, value), do: value in [:normal, :exclusive]
+  defp limit?(:lazy_restore_mode, value), do: value in [:ranged, :whole]
+  defp limit?(:hand_over, value), do: value in [:cell, :sender, :native]
+  defp limit?(:reader_close, value), do: value in [nil, :after_read, :after_burst]
+  defp limit?(:feed_cleanup, value), do: value in [:in_write, :idle, :after_publish, :idle_or_write]
 
   defp limit?(:release_on, value),
     do: is_list(value) and value -- [:request, :shutdown, :evict, :idle, :frozen] == []
@@ -1244,9 +1540,16 @@ defmodule Atanor.Config do
   defp must(:positive), do: "a positive integer"
   defp must(:non_negative), do: "a non-negative integer"
   defp must(:positive_or_nil), do: "nil or a positive integer"
+  defp must(:non_negative_or_nil), do: "nil or a non-negative integer"
   defp must(:ratio), do: "a number above 0"
   defp must(:boolean), do: "true or false"
   defp must(:other_tables), do: ":capture or :skip"
+  defp must(:orphan_frames), do: ":stop or :replicate"
+  defp must(:locking_mode), do: ":normal or :exclusive"
+  defp must(:lazy_restore_mode), do: ":ranged or :whole"
+  defp must(:hand_over), do: ":cell, :sender or :native"
+  defp must(:reader_close), do: "nil, :after_read or :after_burst"
+  defp must(:feed_cleanup), do: ":in_write, :idle, :after_publish or :idle_or_write"
   defp must(:release_on), do: "a list of :request, :shutdown, :evict, :idle and :frozen"
 
   defp must(:tables),

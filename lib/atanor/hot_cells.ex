@@ -451,14 +451,27 @@ defmodule Atanor.HotCells do
   # Runs the move and tells the server and, through it, the peers.
   defp run(instance, address, id, target, reason, timeout) do
     started = System.monotonic_time()
+    hot = Registry.config(instance).hot_cells
+
     # A rebalance move leaves a busy cell where it is: the owner decides, so there is no check-then-move window.
-    opts = [timeout: timeout, only_if_idle: reason == :rebalance]
+    opts = [
+      timeout: timeout,
+      only_if_idle: reason == :rebalance,
+      pre_warm: hot.pre_warm,
+      pre_compact: hot.pre_compact
+    ]
 
     # Without the option, Alambique uses the node's `compaction: [release_deadline_ms:]`.
     opts =
-      case Registry.config(instance).hot_cells.release_deadline_ms do
+      case hot.release_deadline_ms do
         nil -> opts
         ms -> [release_deadline_ms: ms] ++ opts
+      end
+
+    opts =
+      case hot.pre_warm_timeout_ms do
+        nil -> opts
+        ms -> [pre_warm_timeout_ms: ms] ++ opts
       end
 
     result = Cell.move(instance, address, target, opts)

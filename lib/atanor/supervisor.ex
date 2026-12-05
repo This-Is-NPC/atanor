@@ -203,12 +203,19 @@ defmodule Atanor.Supervisor do
         )
 
       %{budget: bytes, budget_source: source} ->
-        wal = config.alambique_opts[:wal]
+        case config.alambique_opts[:wal] do
+          nil ->
+            Logger.info(
+              "atanor: data_dir limited to #{bytes} bytes (#{source}), Alambique disk budget " <>
+                "#{config.alambique_opts[:disk_budget_bytes]} bytes"
+            )
 
-        Logger.info(
-          "atanor: data_dir limited to #{bytes} bytes (#{source}), cells checkpoint at #{wal[:checkpoint_bytes]} " <>
-            "bytes of WAL, #{wal[:max_bytes]} bytes of WAL in all"
-        )
+          wal ->
+            Logger.info(
+              "atanor: data_dir limited to #{bytes} bytes (#{source}), cells checkpoint at #{wal[:checkpoint_bytes]} " <>
+                "bytes of WAL, #{wal[:max_bytes]} bytes of WAL in all"
+            )
+        end
     end
   end
 

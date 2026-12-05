@@ -40,6 +40,23 @@ defmodule Atanor.HotCellsConfigTest do
     end
   end
 
+  test "pre_warm, pre_compact and pre_warm_timeout_ms have defaults and are validated" do
+    assert %{hot_cells: %{pre_warm: true, pre_compact: true, pre_warm_timeout_ms: nil}} = build(nil)
+
+    assert %{hot_cells: %{pre_warm: false, pre_compact: false, pre_warm_timeout_ms: 2_500}} =
+             build(pre_warm: false, pre_compact: false, pre_warm_timeout_ms: 2_500)
+
+    for bad <- [
+          [pre_warm: "yes"],
+          [pre_compact: 1],
+          [pre_warm_timeout_ms: 0],
+          [pre_warm_timeout_ms: -1],
+          [pre_warm_timeout_ms: "2500"]
+        ] do
+      assert_raise ArgumentError, ~r/:hot_cells/, fn -> build(bad) end
+    end
+  end
+
   test "refuses what cannot work" do
     for bad <- [
           [cpu_exit: 90],

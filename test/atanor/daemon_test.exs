@@ -152,6 +152,49 @@ defmodule Atanor.DaemonTest do
       assert errors(env(%{"ATANOR_WEBSOCKET_COMPRESS" => "yes"})) =~ "ATANOR_WEBSOCKET_COMPRESS"
     end
 
+    test "alambique preset, awake idle, lazy_restore, sql locking and feed options reach alambique_opts" do
+      {:ok, %{opts: opts}} =
+        Daemon.load(
+          env(%{
+            "ATANOR_PRESET" => "high_density",
+            "ATANOR_AWAKE_IDLE_CACHE_AFTER_MS" => "10000",
+            "ATANOR_AWAKE_IDLE_CLOSE_AFTER_MS" => "30000",
+            "ATANOR_LAZY_RESTORE_MIN_BYTES" => "1m",
+            "ATANOR_LAZY_RESTORE_MODE" => "whole",
+            "ATANOR_LAZY_RESTORE_PAGE_SIDECAR" => "true",
+            "ATANOR_SQL_LOCKING_MODE" => "normal",
+            "ATANOR_FEED_HAND_OVER" => "sender",
+            "ATANOR_FEED_READER_CLOSE" => "after_burst"
+          })
+        )
+
+      assert opts[:alambique][:preset] == :high_density
+      assert opts[:alambique][:awake] == [idle_cache_after_ms: 10_000, idle_close_after_ms: 30_000]
+      assert opts[:alambique][:lazy_restore] == [min_bytes: 1_048_576, mode: :whole, page_sidecar: true]
+      assert opts[:alambique][:sql] == [locking_mode: :normal]
+      assert opts[:alambique][:feed] == [hand_over: :sender, reader_close: :after_burst]
+
+      # Explicit false boolean is preserved (not dropped as falsy).
+      {:ok, %{opts: opts}} = Daemon.load(env(%{"ATANOR_LAZY_RESTORE_PAGE_SIDECAR" => "false"}))
+      assert opts[:alambique][:lazy_restore] == [page_sidecar: false]
+
+      # Exclusive locking works with low_latency preset (which turns lazy_restore off).
+      {:ok, %{opts: opts}} =
+        Daemon.load(env(%{"ATANOR_PRESET" => "low_latency", "ATANOR_SQL_LOCKING_MODE" => "exclusive"}))
+
+      assert opts[:alambique][:preset] == :low_latency
+      assert opts[:alambique][:sql] == [locking_mode: :exclusive]
+
+      assert errors(env(%{"ATANOR_PRESET" => "fast"})) =~ "ATANOR_PRESET"
+      assert errors(env(%{"ATANOR_LAZY_RESTORE_MODE" => "partial"})) =~ "ATANOR_LAZY_RESTORE_MODE"
+      assert errors(env(%{"ATANOR_LAZY_RESTORE_PAGE_SIDECAR" => "yes"})) =~ "ATANOR_LAZY_RESTORE_PAGE_SIDECAR"
+      assert errors(env(%{"ATANOR_SQL_LOCKING_MODE" => "shared"})) =~ "ATANOR_SQL_LOCKING_MODE"
+      assert errors(env(%{"ATANOR_SQL_LOCKING_MODE" => "exclusive"})) =~ "lazy_restore"
+      assert errors(env(%{"ATANOR_FEED_HAND_OVER" => "other"})) =~ "ATANOR_FEED_HAND_OVER"
+      assert errors(env(%{"ATANOR_FEED_READER_CLOSE" => "never"})) =~ "ATANOR_FEED_READER_CLOSE"
+      assert errors(env(%{"ATANOR_FEED_READER_CLOSE" => "after_read"})) =~ "hand_over: :sender"
+    end
+
     test "the registry advertises the node name, with a join time of seconds by default" do
       {:ok, %{opts: opts}} = Daemon.load(env(%{"ATANOR_ADVERTISE" => "10.0.0.7"}))
       assert opts[:alambique][:registry] == [advertise: "atanor@10.0.0.7", ttl_ms: 15_000, renew_ms: 3_000]
