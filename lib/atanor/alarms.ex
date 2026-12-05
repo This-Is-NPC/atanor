@@ -82,7 +82,7 @@ defmodule Atanor.Alarms do
     worker = Env.worker(env)
 
     with {:ok, id} <- Cell.id(cell),
-         :ok <- Cell.partitioned(instance, cell),
+         :ok <- Cell.check_writable_partition(instance, cell),
          store = Store.handle(instance),
          :ok <- put_index(store, config(instance), at_ms, worker, id),
          {:ok, previous} <-

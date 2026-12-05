@@ -225,7 +225,7 @@ defmodule Atanor.Cell do
 
   defp call(instance, address, kind, fun) do
     with {:ok, id} <- id(address),
-         :ok <- granted(instance, address),
+         :ok <- granted(instance, address, kind),
          config = Registry.config(instance),
          :ok <- maybe_wake_gate(instance, config, id, kind),
          :ok <- maybe_patience(kind) do
@@ -595,25 +595,93 @@ defmodule Atanor.Cell do
     error
   end
 
-  defp granted(instance, {ns, _} = address) do
+  defp granted(instance, {ns, _} = address, kind) do
     case Registry.namespace(instance, ns) do
-      {:ok, _} -> partitioned(instance, address)
+      {:ok, _} -> check_partition_access(instance, address, kind)
       :error -> {:error, {:unknown_namespace, ns}}
+    end
+  end
+
+  defp check_partition_access(instance, address, kind) do
+    case partitioned(instance, address) do
+      :ok ->
+        if kind == :write and partition_fenced?(instance, address),
+          do: unavailable(:fenced),
+          else: :ok
+
+      {:error, {:unavailable, :fenced}} ->
+        unavailable(:fenced)
+
+      {:error, _} = error ->
+        error
     end
   end
 
   @doc """
   Whether `address` can be used in its namespace: always in one that is not
-  partitioned; in a partitioned one only the physical keys of its partitions
-  (`{:error, {:partition_required, namespace}}` otherwise, design §4.2).
+  partitioned; in a partitioned one only the physical keys of its active epoch
+  (`{:error, {:partition_required, namespace}}` for invalid keys, or
+  `{:error, {:unavailable, :fenced}}` for a stale or pending reshard epoch,
+  design §4.2).
   """
-  @spec partitioned(atom, address) :: :ok | {:error, {:partition_required, String.t()}}
+  @spec partitioned(atom, address) ::
+          :ok | {:error, {:partition_required, String.t()} | {:unavailable, :fenced}}
   def partitioned(instance, {ns, key}) do
-    case Registry.partitions(instance, ns) do
+    case Registry.partition_layout(instance, ns) do
       nil -> :ok
-      n -> if Partition.physical?(key, n), do: :ok, else: {:error, {:partition_required, ns}}
+      %{epoch: epoch, partitions: n} -> check_partition_key(instance, ns, key, epoch, n)
     end
   end
+
+  @doc """
+  Whether `address` belongs to a partition shard currently write-fenced for
+  online resharding.
+  """
+  @spec partition_fenced?(atom, address) :: boolean
+  def partition_fenced?(instance, {ns, key}) do
+    case {Registry.partition_meta(instance, ns), Partition.split_epoch(key)} do
+      {%{fenced_epoch: fenced_epoch, fenced_shards: shards}, {:ok, {_, index, key_epoch}}}
+      when fenced_epoch == key_epoch ->
+        MapSet.member?(shards, index)
+
+      _ ->
+        false
+    end
+  end
+
+  @doc false
+  # Validates both partition epoch membership and write-fence status before side-effecting store writes (e.g. alarms).
+  @spec check_writable_partition(atom, address) ::
+          :ok | {:error, {:partition_required, String.t()} | {:unavailable, :fenced}}
+  def check_writable_partition(instance, address) do
+    with :ok <- partitioned(instance, address) do
+      if partition_fenced?(instance, address), do: unavailable(:fenced), else: :ok
+    end
+  end
+
+  defp check_partition_key(instance, ns, key, active_epoch, active_n) do
+    case Partition.split_epoch(key) do
+      {:ok, {_, index, ^active_epoch}} when index < active_n ->
+        :ok
+
+      {:ok, {_, _index, key_epoch}} when key_epoch < active_epoch ->
+        {:error, {:unavailable, :fenced}}
+
+      {:ok, {_, index, key_epoch}} ->
+        if pending_partition?(Registry.partition_meta(instance, ns), key_epoch, index),
+          do: {:error, {:unavailable, :fenced}},
+          else: {:error, {:partition_required, ns}}
+
+      :error ->
+        {:error, {:partition_required, ns}}
+    end
+  end
+
+  defp pending_partition?(%{pending_epoch: epoch, pending_partitions: n}, epoch, index)
+       when is_integer(epoch) and is_integer(n) and index < n,
+       do: true
+
+  defp pending_partition?(_, _, _), do: false
 
   defp validate_key(key) when is_binary(key) and key != "",
     do: if(String.contains?(key, ["/", <<0>>]), do: {:error, :invalid_key}, else: :ok)

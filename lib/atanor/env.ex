@@ -95,8 +95,8 @@ defmodule Atanor.Env do
   @spec partition(t, Cell.address(), binary) :: {:ok, Cell.address()} | not_granted | {:error, term}
   def partition(%__MODULE__{} = env, {ns, _} = cell, partition_key) do
     with :ok <- cell_granted(env, ns),
-         {:ok, n} <- partition_count(env, ns),
-         do: Partition.address(cell, partition_key, n)
+         {:ok, %{epoch: epoch, partitions: n}} <- partition_layout(env, ns),
+         do: Partition.address(cell, partition_key, n, epoch)
   end
 
   @doc """
@@ -106,13 +106,15 @@ defmodule Atanor.Env do
   """
   @spec partitions(t, Cell.address()) :: {:ok, [Cell.address()]} | not_granted | {:error, term}
   def partitions(%__MODULE__{} = env, {ns, _} = cell) do
-    with :ok <- cell_granted(env, ns), {:ok, n} <- partition_count(env, ns), do: Partition.addresses(cell, n)
+    with :ok <- cell_granted(env, ns),
+         {:ok, %{epoch: epoch, partitions: n}} <- partition_layout(env, ns),
+         do: Partition.addresses(cell, n, epoch)
   end
 
-  defp partition_count(env, ns) do
-    case Registry.partitions(env.instance, ns) do
+  defp partition_layout(env, ns) do
+    case Registry.partition_layout(env.instance, ns) do
       nil -> {:error, {:not_partitioned, ns}}
-      n -> {:ok, n}
+      layout -> {:ok, layout}
     end
   end
 

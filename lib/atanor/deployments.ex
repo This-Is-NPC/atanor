@@ -16,6 +16,7 @@ defmodule Atanor.Deployments do
 
   alias Atanor.Deployments.{Head, Watcher}
   alias Atanor.{Manifest, Package, Registry, Store}
+  alias Atanor.Partition.Meta, as: PartitionMeta
 
   @defaults %{max_previous: 20, max_attempts: 16}
   @default_page_size 1_000
@@ -249,7 +250,7 @@ defmodule Atanor.Deployments do
     case Store.get(store, "partitions/" <> ns) do
       {:ok, body, _etag, _meta} ->
         recorded = String.to_integer(body)
-        if recorded == declared, do: :ok, else: {:error, {:partitions_changed, ns, recorded, declared}}
+        check_recorded_partitions(store, ns, recorded, declared)
 
       {:error, :not_found} when is_nil(declared) ->
         :ok
@@ -261,6 +262,19 @@ defmodule Atanor.Deployments do
         error
     end
   end
+
+  defp check_recorded_partitions(_store, _ns, recorded, recorded), do: :ok
+
+  defp check_recorded_partitions(store, ns, recorded, declared) when is_integer(declared) do
+    case PartitionMeta.get(store, ns) do
+      {:ok, %{partitions: ^declared}, _etag} -> :ok
+      {:ok, %{partitions: active}, _etag} -> {:error, {:partitions_changed, ns, active, declared}}
+      _ -> {:error, {:partitions_changed, ns, recorded, declared}}
+    end
+  end
+
+  defp check_recorded_partitions(_store, ns, recorded, declared),
+    do: {:error, {:partitions_changed, ns, recorded, declared}}
 
   defp record_partitions(store, ns, declared) do
     case Store.put(store, "partitions/" <> ns, Integer.to_string(declared), :if_none_match) do

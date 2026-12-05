@@ -24,6 +24,7 @@ defmodule Atanor.Deployments.Watcher do
 
   alias Atanor.{Deployments, Package, Registry, Store, Workers}
   alias Atanor.Deployments.Head
+  alias Atanor.Partition.Meta, as: PartitionMeta
 
   @scope Atanor.PG
 
@@ -129,15 +130,34 @@ defmodule Atanor.Deployments.Watcher do
   end
 
   def handle_info({:head_changed, worker}, state), do: {:noreply, load_worker(state, worker)}
+
+  def handle_info({:partition_meta_changed, ns}, state) do
+    _ = PartitionMeta.sync_namespace(state.name, ns)
+    {:noreply, state}
+  end
+
   def handle_info(_, state), do: {:noreply, state}
 
   defp load_all(state) do
+    state = sync_partitions(state)
+
     case Deployments.workers(state.name) do
       {:ok, workers} ->
-        workers |> Enum.reduce(%{state | listing: nil, pending: %{}}, &load_worker(&2, &1)) |> prune_cache()
+        workers |> Enum.reduce(%{state | listing: state.listing, pending: %{}}, &load_worker(&2, &1)) |> prune_cache()
 
       {:error, reason} ->
         Logger.warning("atanor: could not list the workers in the store: #{inspect(reason)}")
+        %{state | listing: reason}
+    end
+  end
+
+  defp sync_partitions(state) do
+    case PartitionMeta.sync_all(state.name) do
+      :ok ->
+        %{state | listing: nil}
+
+      {:error, reason} ->
+        Logger.warning("atanor: could not sync partition metadata from the store: #{inspect(reason)}")
         %{state | listing: reason}
     end
   end
