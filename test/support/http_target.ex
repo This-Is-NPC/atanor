@@ -26,6 +26,7 @@ defmodule Atanor.Test.HTTPTarget do
     case conn.request_path do
       "/redirect-to" -> conn |> put_resp_header("location", conn.query_params["to"]) |> send_resp(302, "")
       "/big" -> stream(conn, String.to_integer(conn.query_params["bytes"]))
+      "/chunks" -> chunks(conn)
       "/drip" -> drip(send_chunked(conn, 200))
       "/hang" -> conn |> send_chunked(200) |> hang()
       "/redirect-in" -> conn |> put_resp_header("location", "/ok") |> send_resp(302, "")
@@ -42,6 +43,24 @@ defmodule Atanor.Test.HTTPTarget do
 
     Enum.reduce_while(1..max(div(bytes, 65_536), 1), conn, fn _, conn ->
       case chunk(conn, chunk) do
+        {:ok, conn} -> {:cont, conn}
+        {:error, _} -> {:halt, conn}
+      end
+    end)
+  end
+
+  # Streams `n` chunks of `size` bytes (or `"chunk-<i>\n"` when size is absent), optionally delayed.
+  defp chunks(conn) do
+    count = String.to_integer(conn.query_params["count"] || "3")
+    size = conn.query_params["size"] && String.to_integer(conn.query_params["size"])
+    delay = String.to_integer(conn.query_params["delay_ms"] || "0")
+    conn = conn |> put_resp_header("x-streamed", "true") |> send_chunked(200)
+
+    Enum.reduce_while(1..count, conn, fn i, conn ->
+      if delay > 0, do: Process.sleep(delay)
+      payload = if size, do: :binary.copy(<<?a + rem(i - 1, 26)>>, size), else: "chunk-#{i}\n"
+
+      case chunk(conn, payload) do
         {:ok, conn} -> {:cont, conn}
         {:error, _} -> {:halt, conn}
       end
