@@ -8,6 +8,7 @@ mod engine;
 mod guest;
 mod handlers;
 mod host;
+mod host_v2;
 mod stats;
 mod wire;
 

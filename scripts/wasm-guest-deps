@@ -1,18 +1,42 @@
 #!/usr/bin/env bash
-# Assemble GUEST_DIR/wit/deps for a WASM guest crate (not committed): the repository's own WIT
-# packages, linked, and the WASI 0.2.12 packages shipped with the wasmtime-wasi-http crate the
-# NIF already uses. Safe to rerun.
+# Assemble GUEST_DIR/wit/deps (or an explicit WIT_DIR/deps) for a WASM guest crate (not committed):
+# the repository's own WIT packages, linked, and the WASI 0.2.12 packages shipped with the
+# wasmtime-wasi-http crate the NIF already uses. Safe to rerun.
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
-guest="$(cd "${1:?usage: wasm-guest-deps GUEST_DIR}" && pwd)"
-deps="$guest/wit/deps"
+guest="$(cd "${1:?usage: wasm-guest-deps GUEST_DIR [WIT_DIR]}" && pwd)"
+wit_dir="${2:-$guest/wit}"
+deps="$wit_dir/deps"
 wasi="$(cd "$root/native/atanor_wasm" && cargo metadata --format-version 1 \
   | grep -o '"manifest_path":"[^"]*/wasmtime-wasi-http-[^"]*/Cargo.toml"' | head -1 \
   | sed 's/^"manifest_path":"//; s|/Cargo.toml"$||')/wit/deps"
 rm -rf "$deps"
 mkdir -p "$deps"
 cp "$wasi"/*.wit "$deps/"
-for package in cell config worker; do
-  ln -s "$(realpath --relative-to="$deps" "$root/wit/$package")" "$deps/atanor-$package"
-done
+
+has_v1=false
+has_v2=false
+if grep -q '@0\.1\.0' "$wit_dir"/*.wit 2>/dev/null; then
+  has_v1=true
+fi
+if grep -q '@0\.2\.0' "$wit_dir"/*.wit 2>/dev/null; then
+  has_v2=true
+fi
+if ! $has_v1 && ! $has_v2; then
+  has_v1=true
+fi
+
+if $has_v1; then
+  for package in cell config worker; do
+    ln -s "$(realpath --relative-to="$deps" "$root/wit/$package")" "$deps/atanor-$package"
+  done
+fi
+if $has_v2; then
+  if ! $has_v1; then
+    ln -s "$(realpath --relative-to="$deps" "$root/wit/config")" "$deps/atanor-config"
+  fi
+  for package in cell worker; do
+    ln -s "$(realpath --relative-to="$deps" "$root/wit/v0.2/$package")" "$deps/atanor-$package-0.2"
+  done
+fi

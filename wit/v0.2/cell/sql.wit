@@ -1,0 +1,64 @@
+package atanor:cell@0.2.0;
+
+/// SQL on the cells of the namespaces the manifest grants. A cell is
+/// addressed by namespace and key. Statements use SQLite `?` parameters.
+interface sql {
+  variant value {
+    null,
+    integer(s64),
+    real(f64),
+    text(string),
+    blob(list<u8>),
+  }
+
+  record address {
+    namespace: string,
+    key: string,
+  }
+
+  record rows {
+    columns: list<string>,
+    rows: list<list<value>>,
+  }
+
+  record statement {
+    sql: string,
+    params: list<value>,
+  }
+
+  variant error {
+    /// The namespace is not in the manifest's `bindings.cells`.
+    not-granted(string),
+    /// The call failed. See `atanor:cell/sql@0.1.0` for limit and store error codes.
+    failed(string),
+  }
+
+  /// The physical cell that holds `partition-key` of the logical cell, for a
+  /// namespace whose manifest declares `partitions`. Use the returned address
+  /// with every cell function: the same partition key always gives the same
+  /// cell. Fails when the namespace has no partitions or the key is not a valid
+  /// cell key.
+  partition: func(cell: address, partition-key: string) -> result<address, error>;
+
+  /// Runs a read statement. `sql` is one statement: comments, spaces and `;`
+  /// may follow it, another statement may not (`multiple_statements`).
+  query: func(cell: address, sql: string, params: list<value>) -> result<rows, error>;
+
+  /// Runs a read statement with lease verification (`verify_lease: true`), so
+  /// it sees every acknowledged write, including right after a takeover. Costs
+  /// one store read per read (or per batch of reads waiting behind a write).
+  query-strong: func(cell: address, sql: string, params: list<value>) -> result<rows, error>;
+
+  /// Runs a read statement and accepts an answer that misses writes
+  /// acknowledged less than `max-lag-ms` milliseconds before the call. On a
+  /// node that does not own the cell it may be answered from a local replica;
+  /// otherwise the owner answers it. `max-lag-ms` must be above 0.
+  query-bounded: func(cell: address, sql: string, params: list<value>, max-lag-ms: u32) -> result<rows, error>;
+
+  /// Runs a write statement; rows come back for `RETURNING`. `sql` is one
+  /// statement, as in `query` and in each statement of `batch`.
+  execute: func(cell: address, sql: string, params: list<value>) -> result<rows, error>;
+
+  /// Runs the statements in order in one transaction: all commit or none do.
+  batch: func(cell: address, statements: list<statement>) -> result<list<rows>, error>;
+}

@@ -7,7 +7,8 @@ defmodule Atanor.Env do
 
   A worker can read the change feed of a namespace under its `cells` binding
   with `changes/4`, and follow it with `subscribe/3` and `unsubscribe/2`
-  (design §16). The feed is native-only: WASM workers have no import for it.
+  (design §16). WASM workers poll via `atanor:cell/feed@0.2.0` when `bindings.feed`
+  is granted; push subscriptions are native-only.
 
   The env carries the deployment resolved at ingress for the whole request,
   and the ids of the deployments of the workers it can call, resolved with it (`new/2`).
@@ -132,7 +133,7 @@ defmodule Atanor.Env do
   `{:bounded, _}` together with `verify_lease: true`. In a bounded request
   (`route_key/2` returned `consistency: {:bounded, ms}`) `execute/5`,
   `transaction/4`, the alarm and job functions return `{:error, :read_only}`.
-  WASM guests read with `query` (strong) and `query-bounded`.
+  WASM guests read with `query`, `query-strong` (`@0.2.0`, `verify_lease: true`) and `query-bounded`.
   """
   @spec query(t, Cell.address(), String.t(), list, keyword) :: {:ok, map} | not_granted | {:error, term}
   def query(env, {ns, _} = address, sql, params \\ [], opts \\ []) do

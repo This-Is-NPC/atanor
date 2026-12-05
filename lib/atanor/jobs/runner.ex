@@ -118,6 +118,8 @@ defmodule Atanor.Jobs.Runner do
   defp classify_attempt({:ok, {:ok, :ok}}), do: :ok
   # The handler's own return: its error is a handler failure, whatever the term.
   defp classify_attempt({:ok, {:ok, {:error, reason}}}), do: {:error, reason}
+  # Explicit infrastructure error returned by a WIT 0.2.0 WASM job handler (`job-error.infra`).
+  defp classify_attempt({:ok, {:ok, {:infrastructure, reason}}}), do: {:infrastructure, reason}
   defp classify_attempt({:ok, {:error, :handler_fenced}}), do: :fenced
 
   # An error of Atanor or Alambique (`Atanor.Dispatch` marks it where the cell call failed, also when the

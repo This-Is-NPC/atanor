@@ -3,6 +3,7 @@
 
 mod http;
 mod limits;
+mod route_key;
 mod sockets;
 
 use std::sync::atomic::AtomicU8;
@@ -18,14 +19,16 @@ use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
 use wasmtime_wasi_http::{WasiHttpCtx, WasiHttpCtxView, WasiHttpView};
 
 use crate::admission::Slot;
-use crate::component::Prepared;
+use crate::component::{JobHandlerPre, Prepared};
 use crate::engine::{self, Cpu, Runtime};
+use crate::handlers::job_v2::exports::atanor::worker::job_handler::JobError;
 use crate::host::{string, Link};
 use crate::stats;
 use crate::wire::Wire;
 
 pub use http::ReqData;
 pub use limits::{CpuMeter, LimitHit, Limits};
+pub use route_key::RouteKeyRequest;
 pub use sockets::{Incoming, SocketRequest};
 
 use http::Hooks;
@@ -70,6 +73,7 @@ pub enum Call {
         socket: String,
         frame: Incoming,
     },
+    RouteKey(RouteKeyRequest),
 }
 
 impl Call {
@@ -96,6 +100,7 @@ impl Call {
             "ws_message" => sockets::parse_ws_message(it),
             "ws_local" => sockets::parse_ws_local(it),
             "ws_close" => sockets::parse_ws_close(it),
+            "route_key" => route_key::parse_route_key(it),
             _ => None,
         }
     }
@@ -342,6 +347,7 @@ async fn execute(
         pid: job.pid,
         tag: job.tag,
         deadline,
+        empty_grants: matches!(job.call, Call::RouteKey(_)),
     };
     let stderr = MemoryOutputPipe::new(usize_limit(limits.stderr_bytes));
     let store = build_store(
@@ -390,6 +396,7 @@ async fn handler(
         Call::Open { .. } | Call::Message { .. } | Call::Close { .. } => {
             sockets::run_socket(job, &mut store, &job.call, cpu, timing).await
         }
+        Call::RouteKey(req) => route_key::run_route_key(job, &mut store, req, cpu, timing).await,
         Call::Http(_) => Err(error("guest", Wire::text("unexpected http call"))),
     };
 
@@ -442,6 +449,22 @@ async fn run_job(
     cpu: Cpu,
     timing: &mut Timing,
 ) -> HandlerOutcome {
+    let Some(pre) = &job.pre.job else {
+        return Err(error("guest", Wire::text("no job handler")));
+    };
+    match pre {
+        JobHandlerPre::V01(pre) => run_job_v1(pre, &job.call, store, cpu, timing).await,
+        JobHandlerPre::V02(pre) => run_job_v2(pre, &job.call, store, cpu, timing).await,
+    }
+}
+
+async fn run_job_v1(
+    pre: &crate::handlers::job::JobGuestPre<State>,
+    call: &Call,
+    store: &mut Store<State>,
+    cpu: Cpu,
+    timing: &mut Timing,
+) -> HandlerOutcome {
     let Call::Job {
         namespace,
         key,
@@ -450,12 +473,9 @@ async fn run_job(
         kind,
         payload,
         attempt,
-    } = &job.call
+    } = call
     else {
         return Err(error("guest", Wire::text("not a job call")));
-    };
-    let Some(pre) = &job.pre.job else {
-        return Err(error("guest", Wire::text("no job handler")));
     };
     let t0 = Instant::now();
     let guest = pre
@@ -479,6 +499,57 @@ async fn run_job(
         .await
         .map(|r| r.map(|()| Wire::Nil));
     Ok((run0, res))
+}
+
+async fn run_job_v2(
+    pre: &crate::handlers::job_v2::JobV2GuestPre<State>,
+    call: &Call,
+    store: &mut Store<State>,
+    cpu: Cpu,
+    timing: &mut Timing,
+) -> HandlerOutcome {
+    let Call::Job {
+        namespace,
+        key,
+        id,
+        idempotency_key,
+        kind,
+        payload,
+        attempt,
+    } = call
+    else {
+        return Err(error("guest", Wire::text("not a job call")));
+    };
+    let t0 = Instant::now();
+    let guest = pre
+        .instantiate_async(&mut *store)
+        .await
+        .map_err(|e| classify(&e, cpu))?;
+    timing.instantiate_ns = elapsed_ns(t0);
+    let run0 = Instant::now();
+    let res = guest
+        .atanor_worker_job_handler()
+        .call_handle_job(
+            store,
+            namespace,
+            key,
+            id,
+            idempotency_key,
+            kind,
+            payload,
+            *attempt,
+        )
+        .await
+        .map(encode_job_v2_result);
+    Ok((run0, res))
+}
+
+fn encode_job_v2_result(result: Result<(), JobError>) -> Result<Wire, String> {
+    Ok(match result {
+        Ok(()) => Wire::Nil,
+        Err(JobError::App(msg)) => Wire::Tuple(vec![Wire::atom("app_error"), Wire::text(msg)]),
+        Err(JobError::Infra(msg)) => Wire::Tuple(vec![Wire::atom("infra_error"), Wire::text(msg)]),
+    })
 }
 
 #[cfg(test)]

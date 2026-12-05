@@ -1,0 +1,66 @@
+package atanor:cell@0.2.0;
+
+/// Opt-in change feed polling for workers whose manifest sets `bindings.feed`.
+/// Only namespaces declared in `bindings.cells` may be read.
+interface feed {
+  use sql.{value};
+
+  enum op {
+    insert,
+    update,
+    delete,
+  }
+
+  record row-change {
+    namespace: string,
+    cell: string,
+    table: string,
+    op: op,
+    key: list<tuple<string, value>>,
+    row: option<list<tuple<string, value>>>,
+    txid: u64,
+    at-ms: u64,
+    id: string,
+  }
+
+  variant rewind-target {
+    txid(u64),
+    timestamp(s64),
+  }
+
+  record rewind {
+    namespace: string,
+    cell: string,
+    from-txid: u64,
+    to-txid: u64,
+    txid: u64,
+    target: rewind-target,
+    kept: list<string>,
+    at-ms: u64,
+    id: string,
+  }
+
+  variant entry {
+    change(row-change),
+    rewind(rewind),
+  }
+
+  record page {
+    entries: list<entry>,
+    next-position: option<string>,
+  }
+
+  variant error {
+    /// `bindings.feed` is not granted or the namespace is not in `bindings.cells`.
+    not-granted(string),
+    failed(string),
+  }
+
+  /// Reads up to `limit` feed objects after `position` (`none` starts at the
+  /// oldest retained change) for the granted `namespace`.
+  changes: func(namespace: string, position: option<string>, limit: u32) -> result<page, error>;
+
+  /// Returns an opaque feed position at `:now`, moved back by the instance's
+  /// Alambique `skew_margin_ms`.
+  feed-position: func() -> result<string, error>;
+}

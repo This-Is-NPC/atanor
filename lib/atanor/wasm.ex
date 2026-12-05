@@ -318,7 +318,9 @@ defmodule Atanor.Wasm do
       http: manifest.http_allow != [],
       alarms: manifest.alarms,
       sockets: manifest.sockets,
-      jobs: manifest.jobs
+      jobs: manifest.jobs,
+      feed: manifest.feed,
+      route_key: match?({:wasm, _}, manifest.route_key)
     }
 
     started = System.monotonic_time()
@@ -360,6 +362,45 @@ defmodule Atanor.Wasm do
   end
 
   @doc false
+  # Runs the component's exported `atanor:worker/route-key@0.2.0` on ingress with
+  # an empty grant set and tight limits (configured via `wasm.route_key_*` and
+  # optionally tightened in `manifest.route_key`).
+  @spec route_key(Deployment.t(), Request.t(), Env.t(), map) ::
+          {:ok, :none | tuple} | {:error, error | term}
+  def route_key(%Deployment{} = deployment, %Request{} = request, %Env{} = env, rk_limits) do
+    call =
+      {:route_key, request.method, request.scheme, request.host, request.port, request.path, request.query,
+       request.headers}
+
+    custom = route_key_limits(env, deployment.manifest, rk_limits)
+
+    case run(deployment, empty_grants_env(env), call, custom) do
+      {:ok, :none} -> {:ok, :none}
+      {:ok, {:cell, ns, key, nil, consistency}} -> {:ok, {:cell, ns, key, [consistency: consistency]}}
+      {:ok, {:cell, ns, key, pkey, consistency}} -> {:ok, {:cell, ns, key, pkey, [consistency: consistency]}}
+      {:error, _} = error -> error
+    end
+  end
+
+  defp route_key_limits(env, manifest, rk_limits) do
+    settings = settings()
+    wasm_cfg = Atanor.Registry.config(env.instance).wasm
+    base = limits(manifest, settings)
+
+    %{
+      base
+      | timeout_ms: min(Map.get(rk_limits, :timeout_ms, wasm_cfg.route_key_timeout_ms), wasm_cfg.route_key_timeout_ms),
+        cpu_ms: min(Map.get(rk_limits, :cpu_ms, wasm_cfg.route_key_cpu_ms), wasm_cfg.route_key_cpu_ms),
+        fuel: min(Map.get(rk_limits, :fuel, wasm_cfg.route_key_fuel), wasm_cfg.route_key_fuel)
+    }
+  end
+
+  defp empty_grants_env(%Env{deployment: %Deployment{manifest: manifest} = deployment} = env) do
+    stripped = %Manifest{name: manifest.name, kind: manifest.kind, component: manifest.component}
+    %{env | deployment: %{deployment | manifest: stripped}, socket: nil, pins: %{}}
+  end
+
+  @doc false
   # The alarm and WebSocket calls of `Atanor.Dispatch`, each in a fresh
   # instance, with the results the native callbacks return. The caller answers
   # the host calls, so `attach` finds the socket in `env`.
@@ -373,7 +414,12 @@ defmodule Atanor.Wasm do
       {:job, elem(job.cell, 0), elem(job.cell, 1), job.id, job.idempotency_key || job.id, job.kind, job.payload,
        job.attempt}
 
-    with {:ok, nil} <- run(deployment, env, call), do: {:ok, :ok}
+    case run(deployment, env, call) do
+      {:ok, nil} -> {:ok, :ok}
+      {:ok, {:app_error, message}} -> {:ok, {:error, message}}
+      {:ok, {:infra_error, message}} -> {:ok, {:infrastructure, message}}
+      {:error, _} = error -> error
+    end
   end
 
   def execute(%Env{deployment: deployment} = env, {:ws_init, %Request{} = r}) do
@@ -428,9 +474,9 @@ defmodule Atanor.Wasm do
   end
 
   # Runs one call and waits for its result, answering host calls meanwhile.
-  defp run(%Deployment{wasm: prepared} = deployment, %Env{} = env, call) do
+  defp run(%Deployment{wasm: prepared} = deployment, %Env{} = env, call, custom_limits \\ nil) do
     settings = settings()
-    limits = Map.put(limits(deployment.manifest, settings), :nested, env.depth > 0)
+    limits = Map.put(custom_limits || limits(deployment.manifest, settings), :nested, env.depth > 0)
     limits = bound_queue_wait(limits, env)
     tag = :erlang.unique_integer([:positive])
     started = System.monotonic_time()

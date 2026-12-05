@@ -19,8 +19,9 @@ use wasmtime_wasi_http::p2::bindings::ProxyPre;
 use crate::admission::Gate;
 use crate::engine;
 use crate::guest::State;
-use crate::handlers::{alarm, job, local, socket};
+use crate::handlers::{alarm, job, job_v2, local, route_key, socket};
 use crate::host;
+use crate::host_v2;
 use crate::stats;
 
 type HmacSha256 = Hmac<Sha256>;
@@ -36,6 +37,12 @@ pub struct Compiled {
 #[rustler::resource_impl]
 impl Resource for Compiled {}
 
+/// A pre-instantiated job handler, supporting both `@0.1.0` and `@0.2.0`.
+pub enum JobHandlerPre {
+    V01(AssertUnwindSafe<job::JobGuestPre<State>>),
+    V02(AssertUnwindSafe<job_v2::JobV2GuestPre<State>>),
+}
+
 /// A component linked with its grants, ready to instantiate per call. The
 /// handlers are present when the component exports them.
 pub struct Prepared {
@@ -43,7 +50,8 @@ pub struct Prepared {
     pub alarm: Option<AssertUnwindSafe<alarm::AlarmGuestPre<State>>>,
     pub socket: Option<AssertUnwindSafe<socket::SocketGuestPre<State>>>,
     pub local: Option<AssertUnwindSafe<local::LocalGuestPre<State>>>,
-    pub job: Option<AssertUnwindSafe<job::JobGuestPre<State>>>,
+    pub job: Option<JobHandlerPre>,
+    pub route_key: Option<AssertUnwindSafe<route_key::RouteKeyGuestPre<State>>>,
     /// The busy calls of this component (`worker_calls`).
     pub calls: Arc<Gate>,
     /// Jobs of this component in the queue, bounded by `worker_queue`.
@@ -68,12 +76,16 @@ pub struct Grants {
     pub alarms: bool,
     pub sockets: bool,
     pub jobs: bool,
+    pub feed: bool,
+    pub route_key: bool,
 }
 
 const ALARM_HANDLER: &str = "atanor:worker/alarm-handler@0.1.0";
 const SOCKET_HANDLER: &str = "atanor:worker/socket-handler@0.1.0";
 const SOCKET_LOCAL: &str = "atanor:worker/socket-local@0.1.0";
 const JOB_HANDLER: &str = "atanor:worker/job-handler@0.1.0";
+const JOB_HANDLER_V2: &str = "atanor:worker/job-handler@0.2.0";
+const ROUTE_KEY: &str = "atanor:worker/route-key@0.2.0";
 
 #[derive(Debug, PartialEq)]
 pub enum Source {
@@ -238,8 +250,10 @@ fn granted(name: &str, grants: Grants) -> Result<(), PrepareError> {
             Err(PrepareError::NotGranted(name.to_string()))
         }
     };
-    if name.starts_with("atanor:cell/sql@0.1.0") {
+    if name == "atanor:cell/sql@0.1.0" || name == "atanor:cell/sql@0.2.0" {
         denied(grants.sql)
+    } else if name == "atanor:cell/feed@0.2.0" {
+        denied(grants.feed)
     } else if name == "atanor:cell/alarms@0.1.0" {
         denied(grants.alarms)
     } else if name == "atanor:cell/sockets@0.1.0" {
@@ -264,7 +278,9 @@ struct ExportedHandlers {
     alarm: bool,
     socket: bool,
     local: bool,
-    job: bool,
+    job_v1: bool,
+    job_v2: bool,
+    route_key: bool,
 }
 
 fn check_contract(
@@ -287,12 +303,15 @@ fn check_contract(
         alarm: exports(ALARM_HANDLER),
         socket: exports(SOCKET_HANDLER),
         local: exports(SOCKET_LOCAL),
-        job: exports(JOB_HANDLER),
+        job_v1: exports(JOB_HANDLER),
+        job_v2: exports(JOB_HANDLER_V2),
+        route_key: exports(ROUTE_KEY),
     };
     for (needed, present, name) in [
         (grants.alarms, handlers.alarm, ALARM_HANDLER),
         (grants.sockets, handlers.socket, SOCKET_HANDLER),
-        (grants.jobs, handlers.job, JOB_HANDLER),
+        (grants.jobs, handlers.job_v1 || handlers.job_v2, JOB_HANDLER),
+        (grants.route_key, handlers.route_key, ROUTE_KEY),
     ] {
         if needed && !present {
             return Err(PrepareError::MissingExport(name.to_string()));
@@ -326,6 +345,10 @@ fn build_linker(engine: &Engine, grants: Grants) -> Result<Linker<State>, Prepar
     }
     if grants.sql {
         host::link_cell(&mut linker).map_err(other)?;
+        host_v2::link_cell_v2(&mut linker).map_err(other)?;
+    }
+    if grants.feed {
+        host_v2::link_feed_v2(&mut linker).map_err(other)?;
     }
     if grants.secrets {
         host::link_secrets(&mut linker).map_err(other)?;
@@ -370,9 +393,20 @@ pub fn prepare(compiled: &Compiled, grants: Grants) -> Result<Prepared, PrepareE
         .then(|| local::LocalGuestPre::new(instance_pre.clone()).map(AssertUnwindSafe))
         .transpose()
         .map_err(other)?;
-    let job = handlers
-        .job
-        .then(|| job::JobGuestPre::new(instance_pre.clone()).map(AssertUnwindSafe))
+    let job = if handlers.job_v2 {
+        Some(JobHandlerPre::V02(AssertUnwindSafe(
+            job_v2::JobV2GuestPre::new(instance_pre.clone()).map_err(other)?,
+        )))
+    } else if handlers.job_v1 {
+        Some(JobHandlerPre::V01(AssertUnwindSafe(
+            job::JobGuestPre::new(instance_pre.clone()).map_err(other)?,
+        )))
+    } else {
+        None
+    };
+    let route_key = handlers
+        .route_key
+        .then(|| route_key::RouteKeyGuestPre::new(instance_pre.clone()).map(AssertUnwindSafe))
         .transpose()
         .map_err(other)?;
     let pre = ProxyPre::new(instance_pre).map_err(other)?;
@@ -382,6 +416,7 @@ pub fn prepare(compiled: &Compiled, grants: Grants) -> Result<Prepared, PrepareE
         socket,
         local,
         job,
+        route_key,
         calls: runtime.worker_gate(),
         queued: AtomicUsize::new(0),
     })
@@ -550,6 +585,8 @@ mod tests {
             alarms: true,
             sockets: true,
             jobs: false,
+            feed: false,
+            route_key: false,
         };
         vec![
             ("hello", none, true),
@@ -705,5 +742,52 @@ mod tests {
             prepare(&compiled, Grants::default()),
             Err(PrepareError::Other(_))
         ));
+    }
+
+    #[test]
+    fn wit_020_imports_and_exports_enforce_grants() {
+        let sql = Grants {
+            sql: true,
+            ..Grants::default()
+        };
+
+        // sql@0.2.0 needs sql grant.
+        let (cell_v2, _) = compile(engine(), &fixture("cell_v2"), None).unwrap();
+        assert!(matches!(
+            prepare(&cell_v2, Grants::default()),
+            Err(PrepareError::NotGranted(ref name)) if name == "atanor:cell/sql@0.2.0"
+        ));
+        assert!(prepare(&cell_v2, sql).is_ok());
+
+        // route_key grant requires atanor:worker/route-key@0.2.0 export.
+        assert!(matches!(
+            prepare(&cell_v2, Grants { route_key: true, ..sql }),
+            Err(PrepareError::MissingExport(ref name)) if name == "atanor:worker/route-key@0.2.0"
+        ));
+
+        // feed@0.2.0 requires feed grant in addition to sql.
+        let (feed_v2, _) = compile(engine(), &fixture("feed_v2"), None).unwrap();
+        assert!(matches!(
+            prepare(&feed_v2, sql),
+            Err(PrepareError::NotGranted(ref name)) if name == "atanor:cell/feed@0.2.0"
+        ));
+        assert!(prepare(&feed_v2, Grants { feed: true, ..sql }).is_ok());
+
+        // job-handler@0.2.0 satisfies jobs grant with V02 handler.
+        let (job_v2, _) = compile(engine(), &fixture("job_v2"), None).unwrap();
+        let prepared = prepare(&job_v2, Grants { jobs: true, ..sql }).unwrap();
+        assert!(matches!(prepared.job, Some(JobHandlerPre::V02(_))));
+
+        // route-key@0.2.0 satisfies route_key grant.
+        let (routed_v2, _) = compile(engine(), &fixture("routed_v2"), None).unwrap();
+        let prepared = prepare(
+            &routed_v2,
+            Grants {
+                route_key: true,
+                ..sql
+            },
+        )
+        .unwrap();
+        assert!(prepared.route_key.is_some());
     }
 }

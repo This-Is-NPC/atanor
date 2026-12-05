@@ -1,0 +1,33 @@
+package atanor:worker@0.2.0;
+
+/// Optional export for WASM workers whose manifest sets `"route_key": "wasm"`
+/// (or `{"wasm": true, ...}`). Executed on the ingress node before dispatch
+/// with an empty grant set and tight CPU/timeout limits.
+interface route-key {
+  record request {
+    method: string,
+    scheme: string,
+    host: string,
+    port: u16,
+    path: string,
+    query: string,
+    headers: list<tuple<string, string>>,
+  }
+
+  variant consistency {
+    strong,
+    bounded-ms(u32),
+  }
+
+  record cell-route {
+    namespace: string,
+    key: string,
+    partition-key: option<string>,
+    consistency: consistency,
+  }
+
+  /// Returns `some(cell-route)` to bind the request to that cell (dispatching
+  /// to its owner for `strong` or running locally for `bounded-ms`), or `none`
+  /// to run unrouted on ingress.
+  route-key: func(request: request) -> option<cell-route>;
+}

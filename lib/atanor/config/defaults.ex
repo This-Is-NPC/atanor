@@ -152,7 +152,13 @@ defmodule Atanor.Config.Defaults do
   @overview %{timeout_ms: 5_000}
   @metadata %{page_size: 1_000}
   @sockets %{attach_timeout_ms: 5_000, max_attachments: 16}
-  @wasm %{max_batch_bytes: 67_108_864, max_cell_message_bytes: 1_048_576}
+  @wasm %{
+    max_batch_bytes: 67_108_864,
+    max_cell_message_bytes: 1_048_576,
+    route_key_timeout_ms: 100,
+    route_key_cpu_ms: 10,
+    route_key_fuel: 10_000_000
+  }
 
   @channels %{
     max_message_bytes: 16_384,

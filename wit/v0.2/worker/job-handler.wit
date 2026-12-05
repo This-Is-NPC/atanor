@@ -1,0 +1,25 @@
+package atanor:worker@0.2.0;
+
+/// Exported by workers whose manifest sets `bindings.jobs`. Each call runs in
+/// a fresh instance under the worker's limits. Delivery is at least once; the
+/// job id is stable across retries and takeovers.
+interface job-handler {
+  variant job-error {
+    /// Application error: consumes one of `max_attempts`.
+    app(string),
+    /// Infrastructure error: refunds the attempt instead of burning
+    /// `max_attempts`, and retries with infrastructure backoff up to
+    /// `infrastructure_timeout_ms`.
+    infra(string),
+  }
+
+  handle-job: func(
+    namespace: string,
+    key: string,
+    id: string,
+    idempotency-key: string,
+    kind: string,
+    payload: list<u8>,
+    attempt: u32,
+  ) -> result<_, job-error>;
+}
