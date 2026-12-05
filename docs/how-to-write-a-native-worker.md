@@ -91,11 +91,27 @@ none ([how-to-write-a-wasm-worker.md](how-to-write-a-wasm-worker.md)).
    ```
 
    A migration is `[version, sql]`, with versions counting up from 1. `sql` is
-   one statement or a list of statements. Each string is one statement: a
-   string with a second statement after it fails with `multiple_statements`.
-   Each version runs in one transaction that the node holds, so `BEGIN`,
-   `COMMIT`, `END` and `ROLLBACK` are refused (`not_authorized`). To change the schema later, append a
-   migration; never edit one that shipped. The full format is in
+   one inline SQL statement, an external `.sql` file reference
+   `{"file": "migrations/001_hits.sql"}`, or a non-empty list of statements and
+   file references:
+
+   ```json
+   "migrations": [
+     [1, {"file": "migrations/001_hits.sql"}],
+     [2, [{"file": "migrations/002_seed.sql"}, "CREATE INDEX idx_hits_n ON hits (n)"]]
+   ]
+   ```
+
+   File paths are relative to the directory of `atanor.json`, must end in `.sql`,
+   cannot use `.` or `..` segments or absolute paths, and cannot escape the
+   project directory through symlinks. `atanor deploy` and `mix atanor.dev`
+   (`Atanor.Package.from_project/3`) read each file and bundle its SQL
+   deterministically into the package under `max_manifest_bytes`. Each string or
+   `.sql` file holds one statement: a second statement fails with
+   `multiple_statements`. Each version runs in one transaction that the node
+   holds, so `BEGIN`, `COMMIT`, `END` and `ROLLBACK` are refused
+   (`not_authorized`). To change the schema later, append a migration; never
+   edit one that shipped. The full format is in
    [design.md](design.md#3-workers).
 
 4. Start the node from the project directory. It reads `atanor.json` and
@@ -155,6 +171,41 @@ A namespace can add `"partitions": 6` next to its `migrations` to spread a very
 busy cell over six cells, each with its own writer; the worker then addresses
 cells with `Atanor.Env.partition/3`
 ([how-to-partition-a-cell.md](how-to-partition-a-cell.md)).
+
+## Use Ecto schemas, changesets and queries
+
+A native worker can use `Ecto.Schema`, `Ecto.Changeset` and `Ecto.Query`
+against cells without `ecto_sql` or a database pool. Add `{:ecto, "~> 3.12"}`
+to your project's `deps/0`, then run `mix deps.get` and
+`mix deps.compile alambique atanor --force` so `Alambique.Ecto` and
+`Atanor.Ecto` compile.
+
+Call `Atanor.Env.insert/4`, `Atanor.Env.get/5`, `Atanor.Env.all/4`,
+`Atanor.Env.one/4`, `Atanor.Env.update/4` and `Atanor.Env.delete/4`, or call
+`Atanor.Ecto` directly with `{env, cell}` or an `Alambique.Tx` handle inside
+`Atanor.Ecto.transaction/4` (or `Atanor.Env.transaction/4`):
+
+```elixir
+import Ecto.Query
+alias Atanor.{Ecto, Env}
+
+cell = {"notes", org_id}
+
+{:ok, note} = Env.insert(env, cell, Note.changeset(%Note{}, %{title: "Hello"}))
+{:ok, notes} = Env.all(env, cell, from(n in Note, order_by: [desc: n.id]), consistency: {:bounded, 500})
+
+{:ok, updated} =
+  Ecto.transaction(env, cell, fn tx ->
+    {:ok, fresh} = Ecto.get(tx, Note, note.id)
+    {:ok, saved} = Ecto.update(tx, Note.changeset(fresh, %{title: "Published"}))
+    saved
+  end)
+```
+
+Every call routes through `Atanor.Env` and `Atanor.Cell`, so cell grants,
+bounded read-only requests, `Atanor.HotCells` read and write counters, request
+deadlines and takeover recovery apply the same way as for `Env.query/5` and
+`Env.execute/5`.
 
 ## Other traffic
 
@@ -240,6 +291,14 @@ from a replica there and cannot write
 - **413** The body is over `max_body_bytes` (default 1,000,000).
 - **`AlambiqueTestkit.MemoryStore is not available`** Add `alambique_testkit`
   to the project's dev dependencies, as in step 1.
+- **`UndefinedFunctionError` for `Atanor.Ecto` or `Atanor.Env.all/4`** Add
+  `{:ecto, "~> 3.12"}` to your project's dependencies, run `mix deps.get`, and
+  recompile with `mix deps.compile alambique atanor --force`.
+- **`migration file <path> escapes the project directory` or
+  `invalid migration file`** Keep `.sql` migration files inside the project
+  directory with relative paths (no `.` or `..`, no symlinks pointing outside
+  the project), valid UTF-8, non-empty content, and one statement per file
+  without `BEGIN`/`COMMIT`/`ROLLBACK`.
 
 ## Next steps
 
