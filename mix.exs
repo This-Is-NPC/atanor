@@ -75,6 +75,8 @@ defmodule Atanor.MixProject do
       {:ranch, "~> 2.1", optional: true},
       # Ecto schemas, changesets and queries via Alambique.Ecto; optional.
       {:ecto, "~> 3.12", optional: true},
+      # Optional IANA time zone database for non-UTC cron schedules; UTC needs none.
+      {:tzdata, "~> 1.1", optional: true},
       # The dashboard (design 10.1); the runtime does not need them.
       {:phoenix, "~> 1.8 and >= 1.8.17", optional: true},
       {:phoenix_live_view, "~> 1.2 and >= 1.2.14", optional: true},

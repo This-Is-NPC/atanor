@@ -140,4 +140,155 @@ defmodule Atanor.Jobs.CronPropertyTest do
       end
     end
   end
+
+  describe "IANA time zones" do
+    @tzdb Tzdata.TimeZoneDatabase
+    @zones ["Etc/UTC", "UTC", "America/New_York", "America/Sao_Paulo", "Europe/Berlin", "Asia/Tokyo"]
+
+    # Targeted DST transition windows (spring-forward and fall-back) plus general 2018..2030 instants.
+    @dst_anchors [
+      # America/New_York spring-forward 2026-03-08 & fall-back 2026-11-01
+      DateTime.to_unix(~U[2026-03-08 04:00:00Z], :millisecond),
+      DateTime.to_unix(~U[2026-11-01 03:00:00Z], :millisecond),
+      # Europe/Berlin spring-forward 2026-03-29 & fall-back 2026-10-25
+      DateTime.to_unix(~U[2026-03-28 22:00:00Z], :millisecond),
+      DateTime.to_unix(~U[2026-10-24 22:00:00Z], :millisecond),
+      # America/Sao_Paulo midnight spring-forward 2018-11-04 & fall-back 2019-02-17
+      DateTime.to_unix(~U[2018-11-04 00:00:00Z], :millisecond),
+      DateTime.to_unix(~U[2019-02-16 23:00:00Z], :millisecond)
+    ]
+
+    defp zone_gen, do: member_of(@zones)
+
+    defp dst_or_general_instant do
+      one_of([
+        gen all(anchor <- member_of(@dst_anchors), offset <- integer(0..(8 * 3_600_000))) do
+          anchor + offset
+        end,
+        map(integer(1_514_764_800..1_924_905_600), &(&1 * 1000 + 373))
+      ])
+    end
+
+    # Independent oracle: whether `ms` (a minute boundary) fires in `tz`.
+    # Matches iff local wall time matches `sets` AND `ms` is the first UTC occurrence
+    # of that local wall time (never the second pass of an ambiguous fall-back hour).
+    defp fires_in_tz?([minute, hour, dom, month, dow], tz, ms) do
+      {:ok, dt} = ms |> div(1000) |> DateTime.from_unix!() |> DateTime.shift_zone(tz, @tzdb)
+
+      if first_occurrence?(dt, tz) do
+        dow_set = MapSet.new(dow, &rem(&1, 7))
+        dom? = dt.day in dom
+        dow? = rem(Date.day_of_week(Date.new!(dt.year, dt.month, dt.day)), 7) in dow_set
+
+        day? =
+          cond do
+            MapSet.size(dom) == 31 and MapSet.size(dow_set) == 7 -> true
+            MapSet.size(dom) == 31 -> dow?
+            MapSet.size(dow_set) == 7 -> dom?
+            true -> dom? or dow?
+          end
+
+        dt.minute in minute and dt.hour in hour and dt.month in month and day?
+      else
+        false
+      end
+    end
+
+    defp first_occurrence?(dt, tz) do
+      naive = DateTime.to_naive(dt)
+
+      case DateTime.from_naive(naive, tz, @tzdb) do
+        {:ok, resolved} -> DateTime.to_unix(resolved, :millisecond) == DateTime.to_unix(dt, :millisecond)
+        {:ambiguous, first, _second} -> DateTime.to_unix(first, :millisecond) == DateTime.to_unix(dt, :millisecond)
+        _ -> false
+      end
+    end
+
+    defp scan_tz(sets, tz, from, days) do
+      start = Integer.floor_div(from, @minute) * @minute + @minute
+
+      Enum.find_value(0..(days * 1440), fn n ->
+        candidate = start + n * @minute
+        if fires_in_tz?(sets, tz, candidate), do: candidate
+      end)
+    end
+
+    property "next_after in any IANA zone agrees with a minute-by-minute scan across DST transitions" do
+      check all({text, sets, _} <- expression(), tz <- zone_gen(), from <- dst_or_general_instant(), max_runs: 100) do
+        opts = [timezone: tz, time_zone_database: @tzdb]
+        result = Cron.next_after(text, from, opts)
+
+        case scan_tz(sets, tz, from, 4) do
+          nil ->
+            case result do
+              {:ok, at} -> assert at > from + 4 * 1440 * @minute and fires_in_tz?(sets, tz, at)
+              {:error, :no_match} -> :ok
+            end
+
+          expected ->
+            assert result == {:ok, expected}
+        end
+      end
+    end
+
+    property "next_after in any IANA zone is strictly later, aligned, and monotone across DST" do
+      check all(
+              {text, _, _} <- expression(),
+              tz <- zone_gen(),
+              from <- dst_or_general_instant(),
+              delta <- integer(0..(2 * 86_400_000)),
+              max_runs: 100
+            ) do
+        {:ok, spec} = Cron.parse(text, timezone: tz, time_zone_database: @tzdb)
+
+        with {:ok, a} <- Cron.next_after(spec, from), {:ok, b} <- Cron.next_after(spec, from + delta) do
+          assert a > from and rem(a, @minute) == 0
+          assert b >= a
+          assert b > from + delta
+          if from + delta < a, do: assert(b == a)
+          assert {:ok, c} = Cron.next_after(spec, a)
+          assert c > a
+        end
+      end
+    end
+
+    property "advancing across fall-back never double-fires the same local wall minute" do
+      fall_back_cases = [
+        {"America/New_York", DateTime.to_unix(~U[2026-11-01 03:30:00Z], :millisecond)},
+        {"Europe/Berlin", DateTime.to_unix(~U[2026-10-24 23:00:00Z], :millisecond)},
+        {"America/Sao_Paulo", DateTime.to_unix(~U[2019-02-17 00:00:00Z], :millisecond)}
+      ]
+
+      check all(
+              {tz, start_ms} <- member_of(fall_back_cases),
+              minute <- member_of(["0", "15", "30", "45", "*/15", "*/30"]),
+              hour <- member_of(["*", "0-3", "1", "2", "23"]),
+              max_runs: 60
+            ) do
+        {:ok, spec} = Cron.parse("#{minute} #{hour} * * *", timezone: tz, time_zone_database: @tzdb)
+        end_ms = start_ms + 6 * 3_600_000
+
+        fires =
+          Stream.unfold(start_ms, fn cursor ->
+            case Cron.next_after(spec, cursor) do
+              {:ok, next} when next <= end_ms -> {next, next}
+              _ -> nil
+            end
+          end)
+          |> Enum.to_list()
+
+        # Strictly increasing UTC instants
+        assert fires == Enum.uniq(fires) and fires == Enum.sort(fires)
+
+        # Distinct local wall-clock minutes (no repeated wall time fired twice)
+        wall_times =
+          Enum.map(fires, fn ms ->
+            {:ok, dt} = ms |> DateTime.from_unix!(:millisecond) |> DateTime.shift_zone(tz, @tzdb)
+            {dt.year, dt.month, dt.day, dt.hour, dt.minute}
+          end)
+
+        assert wall_times == Enum.uniq(wall_times)
+      end
+    end
+  end
 end

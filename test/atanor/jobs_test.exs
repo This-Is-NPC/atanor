@@ -534,6 +534,166 @@ defmodule Atanor.JobsTest do
     assert until(fn -> length(effects(node, "a")) >= 2 end)
   end
 
+  describe "cron time zones" do
+    defp start_at(start_ms, opts) do
+      world = ManualClock.new(start_ms)
+      alarms = Keyword.merge([clock: {ManualClock, ManualClock.config(world, 0)}, tick_ms: 20], opts[:alarms] || [])
+      node = Node.start(Keyword.merge([workers: [Manifests.jobs("jobs")]], Keyword.put(opts, :alarms, alarms)))
+      on_exit(fn -> Node.stop(node) end)
+      {node, world}
+    end
+
+    test "schedules and fires in an IANA time zone across spring-forward and fall-back DST" do
+      # Start at 2026-03-08 06:00:00Z (01:00:00 EST in America/New_York, 1 hour before spring-forward).
+      spring_start = DateTime.to_unix(~U[2026-03-08 06:00:00Z], :millisecond)
+      {node, world} = start_at(spring_start, jobs: [time_zone_database: Tzdata.TimeZoneDatabase])
+
+      assert %{status: 200, body: "{:ok, " <> _} =
+               Req.post!(
+                 "#{node.url}/cron?key=spring&expr=30%202%20*%20*%20*&tz=America%2FNew_York",
+                 retry: false
+               )
+
+      # 02:30 does not exist on 2026-03-08; first fire is 2026-03-09 02:30 EDT (06:30:00Z).
+      expected_spring = DateTime.to_unix(~U[2026-03-09 06:30:00Z], :millisecond)
+
+      assert {:ok, %{rows: [["America/New_York", ^expected_spring]]}} =
+               query(node, "spring", "SELECT timezone, next_at_ms FROM _atanor_cron")
+
+      # Advance to just before 2026-03-09 06:30Z: still not fired.
+      ManualClock.advance(world, expected_spring - spring_start - 1_000)
+      assert effects(node, "spring") == []
+
+      # Advance past 2026-03-09 06:30Z: fires once.
+      ManualClock.advance(world, 1_000)
+      assert until(fn -> effects(node, "spring") == ["cron"] end)
+
+      # Fall-back: start at 2026-11-01 04:00:00Z (00:00:00 EDT in America/New_York).
+      fall_start = DateTime.to_unix(~U[2026-11-01 04:00:00Z], :millisecond)
+      {node2, world2} = start_at(fall_start, jobs: [time_zone_database: Tzdata.TimeZoneDatabase])
+
+      assert %{status: 200, body: "{:ok, " <> _} =
+               Req.post!(
+                 "#{node2.url}/cron?key=fall&expr=30%201%20*%20*%20*&tz=America%2FNew_York",
+                 retry: false
+               )
+
+      first_fire = DateTime.to_unix(~U[2026-11-01 05:30:00Z], :millisecond)
+      next_day_fire = DateTime.to_unix(~U[2026-11-02 06:30:00Z], :millisecond)
+
+      assert {:ok, %{rows: [["America/New_York", ^first_fire]]}} =
+               query(node2, "fall", "SELECT timezone, next_at_ms FROM _atanor_cron")
+
+      # Advance to first occurrence (01:30 EDT = 05:30Z): fires once and advances past the repeated 01:30 EST.
+      ManualClock.advance(world2, first_fire - fall_start)
+      assert until(fn -> effects(node2, "fall") == ["cron"] end)
+
+      assert until(fn ->
+               match?(
+                 {:ok, %{rows: [[^next_day_fire]]}},
+                 Cell.query(node2.name, {"jobs", "fall"}, "SELECT next_at_ms FROM _atanor_cron")
+               )
+             end)
+
+      # Advance past the repeated 01:30 EST (06:30Z): must NOT double-fire.
+      ManualClock.advance(world2, 3_600_000)
+      assert until(fn -> runs(node2, "fall") == [1] end)
+      assert length(effects(node2, "fall")) == 1
+    end
+
+    test "rejects invalid time zones at cron registration time" do
+      {node, _world} = start(jobs: [time_zone_database: Tzdata.TimeZoneDatabase])
+
+      assert {:error, reason} =
+               Cell.transaction(node.name, {"jobs", "badtz"}, fn tx ->
+                 Atanor.Jobs.cron(tx, node.name, "jobs", {"jobs", "badtz"}, %{
+                   kind: "cron",
+                   payload: "",
+                   expression: "0 9 * * *",
+                   timezone: "Mars/Olympus"
+                 })
+               end)
+
+      assert inspect(reason) =~ "invalid cron timezone"
+      assert inspect(reason) =~ "time_zone_not_found"
+
+      assert {:ok, %{rows: []}} =
+               query(node, "badtz", "SELECT name FROM sqlite_master WHERE type = 'table' AND name = '_atanor_cron'")
+
+      # Without a non-UTC time zone database, non-UTC zones are refused at registration time.
+      {node_utc, _world_utc} = start(jobs: [time_zone_database: Calendar.UTCOnlyTimeZoneDatabase])
+
+      assert {:error, utc_reason} =
+               Cell.transaction(node_utc.name, {"jobs", "utconly"}, fn tx ->
+                 Atanor.Jobs.cron(tx, node_utc.name, "jobs", {"jobs", "utconly"}, %{
+                   kind: "cron",
+                   payload: "",
+                   expression: "0 9 * * *",
+                   timezone: "America/New_York"
+                 })
+               end)
+
+      assert inspect(utc_reason) =~ "utc_only_time_zone_database"
+    end
+
+    test "migrates a legacy _atanor_cron table without a timezone column" do
+      {node, world} = start(jobs: [time_zone_database: Tzdata.TimeZoneDatabase])
+
+      # Simulate an existing cell created before the timezone column existed.
+      assert {:ok, _} =
+               Cell.transaction(node.name, {"jobs", "legacy"}, fn tx ->
+                 Atanor.Jobs.Schema.ensure!(tx)
+
+                 :ok =
+                   Alambique.Tx.script(tx, """
+                   CREATE TABLE _atanor_cron (
+                     id TEXT PRIMARY KEY,
+                     worker TEXT NOT NULL,
+                     kind TEXT NOT NULL,
+                     payload BLOB NOT NULL,
+                     expression TEXT NOT NULL,
+                     next_at_ms INTEGER NOT NULL,
+                     max_attempts INTEGER NOT NULL,
+                     unique_key TEXT,
+                     idempotency_key TEXT NOT NULL,
+                     enabled INTEGER NOT NULL DEFAULT 1,
+                     inserted_at_ms INTEGER NOT NULL,
+                     last_job_id TEXT
+                   );
+                   CREATE INDEX _atanor_cron_next ON _atanor_cron(enabled, next_at_ms);
+                   """)
+
+                 {:ok, _} =
+                   Alambique.Tx.execute(
+                     tx,
+                     "INSERT INTO _atanor_cron (id, worker, kind, payload, expression, next_at_ms, max_attempts, idempotency_key, enabled, inserted_at_ms) " <>
+                       "VALUES ('legacy1', 'jobs', 'cron', ?, '* * * * *', ?, 3, 'legacy1', 1, ?)",
+                     [{:blob, "cron"}, @start + 60_000, @start]
+                   )
+
+                 _ = Atanor.Jobs.Wake.arm!(tx, node.name, {"jobs", "legacy"}, @start + 60_000)
+                 :ok
+               end)
+
+      # Advance clock so Claim fires the legacy cron row and runs the column migration.
+      ManualClock.advance(world, 60_000)
+      assert until(fn -> effects(node, "legacy") == ["cron"] end)
+
+      assert {:ok, %{rows: [["legacy1", "Etc/UTC"]]}} =
+               query(node, "legacy", "SELECT id, timezone FROM _atanor_cron WHERE id = 'legacy1'")
+
+      # Registering a new timezone-aware cron on the migrated cell also works.
+      assert %{status: 200, body: "{:ok, " <> _} =
+               Req.post!(
+                 "#{node.url}/cron?key=legacy&expr=0%209%20*%20*%20*&tz=Asia%2FTokyo",
+                 retry: false
+               )
+
+      assert {:ok, %{rows: [["Etc/UTC"], ["Asia/Tokyo"]]}} =
+               query(node, "legacy", "SELECT timezone FROM _atanor_cron ORDER BY inserted_at_ms")
+    end
+  end
+
   test "a stop cancels the attempt that outlives stop.jobs_ms before the detector goes" do
     {node, _world} = start(stop: [jobs_ms: 50])
     table = :"gate_#{System.unique_integer([:positive])}"

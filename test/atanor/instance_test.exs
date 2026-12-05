@@ -161,6 +161,8 @@ defmodule Atanor.InstanceTest do
             {@valid ++ [jobs: [worker_concurrency: 9, concurrency: 8]], ~r/:worker_concurrency/},
             {@valid ++ [jobs: [backoff_ms: 10, max_backoff_ms: 9]], ~r/:backoff_ms/},
             {@valid ++ [jobs: [dead_retention_ms: 0]], ~r/:dead_retention_ms/},
+            {@valid ++ [jobs: [time_zone_database: :not_a_tzdb]], ~r/:time_zone_database/},
+            {@valid ++ [jobs: [time_zone_database: "Tzdata"]], ~r/:time_zone_database/},
             {@valid ++ [sweeps: [renew_ms: 10, lease_ttl_ms: 10]], ~r/:renew_ms/},
             {@valid ++ [sweeps: [cell_timeout_ms: 20_000, lease_ttl_ms: 20_000]], ~r/:cell_timeout_ms/},
             {@valid ++ [sweeps: [canary_gate: "later"]], ~r/canary_gate/},
@@ -215,6 +217,14 @@ defmodule Atanor.InstanceTest do
     test "accept :infinity for the dead-letter retention" do
       config = Atanor.Config.build(@valid ++ [jobs: [dead_retention_ms: :infinity]])
       assert config.jobs.dead_retention_ms == :infinity
+    end
+
+    test "accept a Calendar.TimeZoneDatabase module for jobs" do
+      config = Atanor.Config.build(@valid ++ [jobs: [time_zone_database: Tzdata.TimeZoneDatabase]])
+      assert config.jobs.time_zone_database == Tzdata.TimeZoneDatabase
+
+      default_config = Atanor.Config.build(@valid)
+      assert default_config.jobs.time_zone_database == nil
     end
 
     test "accept a placement with a meta store" do

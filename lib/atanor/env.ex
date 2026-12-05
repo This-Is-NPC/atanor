@@ -450,8 +450,9 @@ defmodule Atanor.Env do
   end
 
   @doc """
-  Registers a recurring job on a cell. The expression is five-field cron in
-  UTC (design §15.4).
+  Registers a recurring job on a cell. The expression is five-field cron,
+  evaluated in `timezone` (an IANA time zone name; defaults to `"Etc/UTC"`,
+  design §15.4).
   """
   @spec cron(t, Cell.address(), map) ::
           {:ok, String.t()} | {:ok, {:duplicate, String.t()}} | not_granted | {:error, term}

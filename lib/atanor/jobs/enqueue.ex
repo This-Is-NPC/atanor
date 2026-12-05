@@ -151,14 +151,15 @@ defmodule Atanor.Jobs.Enqueue do
     {:ok, _} =
       Tx.execute(
         tx,
-        "INSERT INTO _atanor_cron (id, worker, kind, payload, expression, next_at_ms, max_attempts, unique_key, idempotency_key, enabled, inserted_at_ms) " <>
-          "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)",
+        "INSERT INTO _atanor_cron (id, worker, kind, payload, expression, timezone, next_at_ms, max_attempts, unique_key, idempotency_key, enabled, inserted_at_ms) " <>
+          "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)",
         [
           id,
           worker,
           spec.kind,
           {:blob, spec.payload},
           spec.expression,
+          spec.timezone,
           spec.next_at_ms,
           spec.max_attempts,
           spec.unique_key,
@@ -250,14 +251,37 @@ defmodule Atanor.Jobs.Enqueue do
   defp normalize_cron!(spec, config, now) do
     base = normalize!(spec, config, now)
     expression = fetch_field(spec, :expression, "expression")
+    timezone = fetch_timezone(spec)
 
     unless is_binary(expression), do: raise(ArgumentError, "a cron job needs an expression")
 
-    case Cron.next_after(expression, now) do
-      {:ok, next} -> Map.merge(base, %{expression: expression, next_at_ms: next})
-      {:error, reason} -> raise ArgumentError, "invalid cron expression: #{inspect(reason)}"
+    opts = cron_opts(timezone, config)
+
+    case Cron.next_after(expression, now, opts) do
+      {:ok, next} ->
+        Map.merge(base, %{expression: expression, timezone: timezone, next_at_ms: next})
+
+      {:error, {:timezone, reason}} ->
+        raise ArgumentError, "invalid cron timezone #{inspect(timezone)}: #{inspect(reason)}"
+
+      {:error, reason} ->
+        raise ArgumentError, "invalid cron expression: #{inspect(reason)}"
     end
   end
+
+  defp fetch_timezone(spec) do
+    raw =
+      cond do
+        Map.has_key?(spec, :timezone) -> Map.fetch!(spec, :timezone)
+        Map.has_key?(spec, "timezone") -> Map.fetch!(spec, "timezone")
+        true -> nil
+      end
+
+    if is_nil(raw), do: Cron.default_timezone(), else: raw
+  end
+
+  defp cron_opts(timezone, %{time_zone_database: nil}), do: [timezone: timezone]
+  defp cron_opts(timezone, %{time_zone_database: db}), do: [timezone: timezone, time_zone_database: db]
 
   defp fetch_field(spec, atom_key, string_key, default \\ nil) do
     spec[atom_key] || spec[string_key] || default

@@ -114,19 +114,43 @@ in step 6.
    `enqueue-batch` takes `sql` statements and the job in one transaction. See
    [how-to-write-a-wasm-worker.md](how-to-write-a-wasm-worker.md).
 
-7. Recurring work uses a five-field UTC cron expression:
+7. Recurring work uses a five-field cron expression with an optional IANA
+   `timezone` (default `"Etc/UTC"`):
 
    ```elixir
    Atanor.Env.cron(env, cell, %{
      kind: "cleanup",
      payload: "",
-     expression: "0 3 * * *"
+     expression: "0 3 * * *",
+     timezone: "America/New_York"
    })
    ```
 
-   Each fire inserts a normal job; the cron row itself is the schedule. Times
-   are UTC. Time zones are not supported; see [known limitations](known-limitations.md)
-   and [design §15.4](design.md#154-execution-retries-cron-and-timeouts).
+   Each fire inserts a normal job; the cron row itself is the schedule.
+   `"Etc/UTC"` and `"UTC"` are built in and need no time zone database. To use
+   other IANA time zones, add a `Calendar.TimeZoneDatabase` dependency such as
+   `{:tzdata, "~> 1.1"}` to your application and either configure Elixir's
+   global database:
+
+   ```elixir
+   config :elixir, :time_zone_database, Tzdata.TimeZoneDatabase
+   ```
+
+   or pass it per Atanor instance in `jobs: [time_zone_database: Tzdata.TimeZoneDatabase]`.
+   Invalid time zone names and non-UTC zones without a non-UTC
+   `Calendar.TimeZoneDatabase` are rejected at registration time.
+
+   Daylight saving time transitions follow deterministic rules:
+
+   - **Spring-forward (non-existent wall time):** skipped; the schedule advances
+     to the next valid local wall time that matches the expression (for example,
+     `30 2 * * *` in `America/New_York` skips the spring-forward day and fires
+     at 02:30 the following day).
+   - **Fall-back (ambiguous / repeated wall time):** fires once on the first
+     occurrence (before the offset change); the repeated occurrence is skipped
+     so the job never runs twice for the same local wall time.
+
+   See [design §15.4](design.md#154-execution-retries-cron-and-timeouts).
 
 8. Observe and recover. With the admin API:
 
@@ -159,6 +183,11 @@ in step 6.
   `{:missing_callback, module, {:handle_job, 2}}`.
 - **`{:error, {:not_granted, :jobs}}`.** The manifest does not grant jobs, or
   the cell's namespace is not under `cells`.
+- **A cron registration raises `invalid cron timezone ... :utc_only_time_zone_database`.**
+  A non-UTC IANA `timezone` needs a `Calendar.TimeZoneDatabase` (such as
+  `{:tzdata, "~> 1.1"}`) configured via `config :elixir, :time_zone_database, Tzdata.TimeZoneDatabase`
+  or `jobs: [time_zone_database: Tzdata.TimeZoneDatabase]`. `"Etc/UTC"` and
+  `"UTC"` work with no extra dependency.
 - **`{:error, :queue_full}`, `{:error, :too_many_crons}` or
   `{:error, :too_many_tombstones}`.** A cell is bounded, so one key cannot fill
   the store: `jobs.max_pending` (10 000 pending and running jobs) and

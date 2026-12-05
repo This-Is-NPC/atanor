@@ -36,6 +36,8 @@ defmodule Atanor.Jobs do
   @doc """
   Registers a recurring job. The cron row is a schedule; each fire inserts a
   normal job with the deterministic idempotency key `<cron id>:<fire ms>`.
+  `spec` takes `:expression` (five-field cron) and an optional `:timezone`
+  (IANA time zone name, defaulting to `"Etc/UTC"`).
   """
   @spec cron(Tx.t(), Env.t(), Cell.address(), map) ::
           {:ok, String.t()} | {:ok, {:duplicate, String.t()}} | {:error, term}

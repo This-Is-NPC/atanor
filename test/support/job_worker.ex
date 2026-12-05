@@ -60,8 +60,11 @@ defmodule Atanor.Test.JobWorker do
   end
 
   def handle_request(%Request{method: "POST", path: "/cron", query: query}, env) do
-    %{"key" => key, "expr" => expr} = URI.decode_query(query)
-    reply(Env.cron(env, {"jobs", key}, %{kind: "cron", payload: "cron", expression: expr}))
+    params = URI.decode_query(query)
+    %{"key" => key, "expr" => expr} = params
+    spec = %{kind: "cron", payload: "cron", expression: expr}
+    spec = if tz = params["tz"], do: Map.put(spec, :timezone, tz), else: spec
+    reply(Env.cron(env, {"jobs", key}, spec))
   end
 
   def handle_request(%Request{method: "GET", path: "/jobs", query: query}, env) do
