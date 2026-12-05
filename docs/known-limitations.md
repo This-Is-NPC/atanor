@@ -149,23 +149,6 @@ breaker.
 **Evidence.** `Alambique.Store.Breaker`, `Atanor.StoreLog`, `Atanor.Overview.store_breakers/1`, and
 `test/atanor/store_log_test.exs`. Full CPU-starvation load-lab verification has not been re-run.
 
-### Pending jobs stay stuck in a restored cell that gets no new job
-
-**What happens.** A bucket copied while nodes serve (for example `mc mirror`) can hold a cell whose `@jobs` wake
-row names an index object under `alarms/` that the copy lacks, because the index and the cells are copied at
-different moments. A restored cell like that with `pending` jobs, or a `running` job whose claim has expired,
-does not run them until the next enqueue or re-arm of that cell: that call finds the wake overdue by more than
-`alarms.timeout_ms`, checks the index object and puts it back (`Atanor.Jobs`, `heal_index`). A cell that gets
-no new enqueue stays stuck, across node restarts.
-
-**Workaround.** Take the copy after every node drained (`POST /drain`), enqueue a job to the cell, or write the
-missing index object by hand
-([how-to-operate-atanor.md](how-to-operate-atanor.md#restore-from-a-copy-of-a-live-bucket)). `set_alarm` alarms use
-the same index and were not tested.
-
-**Evidence.** `heal_index` in `lib/atanor/jobs.ex`, which the wake check calls, and the restore steps in
-[how-to-operate-atanor.md](how-to-operate-atanor.md#restore-from-a-copy-of-a-live-bucket).
-
 ### Dirty IO threads are not sized to the CPU quota on cgroup v1 hosts
 
 **What happens.** `rel/env.sh.eex` reads the CPU quota from cgroup v2 only. On a cgroup v1 host the node keeps the

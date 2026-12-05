@@ -154,6 +154,16 @@ defmodule Atanor.CLI do
       options: []
     },
     %{
+      name: "alarms reconcile",
+      args: "",
+      summary: "Scan cells in the store and repair missing alarm index entries.",
+      doc:
+        "Needs `cluster:admin`. Scans cells in the store (including asleep cells) and recreates missing `alarms/` index entries for both `@jobs` and `set_alarm` rows, for example after restoring from a copy of a live bucket. Exits 1 when any cell could not be reconciled.",
+      options: [
+        %{flag: :namespace, type: :string, arg: "NAMESPACE", doc: "Reconcile only cells in this namespace."}
+      ]
+    },
+    %{
       name: "token create",
       args: "NAME --scope SCOPE",
       summary: "Create a scoped token and print its secret once.",
@@ -296,18 +306,18 @@ defmodule Atanor.CLI do
 
   defp dispatch(argv, ctx) do
     {leading, argv} = leading_options(argv, [])
-
-    {name, rest} =
-      case argv do
-        ["token", sub | rest] when not is_nil(sub) -> {"token " <> sub, rest}
-        [name | rest] -> {name, rest}
-      end
+    {name, rest} = command_name(argv)
 
     case Enum.find(@commands, &(&1.name == name)) do
       nil -> {:usage, "unknown command #{inspect(name)}"}
       command -> parse_and_run(command, leading ++ rest, ctx)
     end
   end
+
+  defp command_name([group, sub | rest]) when group in ["token", "alarms"] and not is_nil(sub),
+    do: {group <> " " <> sub, rest}
+
+  defp command_name([name | rest]), do: {name, rest}
 
   # `--profile` and `--timeout` may come before the command.
   defp leading_options([flag, value | rest], acc) when flag in ["--profile", "--timeout"],
@@ -354,6 +364,10 @@ defmodule Atanor.CLI do
   defp run_command("versions", opts, [w], ctx), do: with_conn(opts, ctx, :request, &versions(&1, w, opts))
 
   defp run_command("drain", opts, [], ctx), do: with_conn(opts, ctx, :drain, &drain/1)
+
+  defp run_command("alarms reconcile", opts, [], ctx),
+    do: with_conn(opts, ctx, :reconcile, &reconcile_alarms(&1, opts))
+
   defp run_command("token create", opts, [name], ctx), do: with_conn(opts, ctx, :request, &token_create(&1, name, opts))
   defp run_command("token list", opts, [], ctx), do: with_conn(opts, ctx, :request, &token_list(&1, opts))
   defp run_command("token revoke", opts, [id], ctx), do: with_conn(opts, ctx, :request, &token_revoke(&1, id))
@@ -453,6 +467,9 @@ defmodule Atanor.CLI do
 
       kind == :drain ->
         seconds(env, "ATANOR_DRAIN_TIMEOUT", @defaults.drain_timeout)
+
+      kind == :reconcile ->
+        seconds(env, "ATANOR_TIMEOUT", @defaults.drain_timeout)
 
       true ->
         seconds(env, "ATANOR_TIMEOUT", @defaults.timeout)
@@ -791,6 +808,25 @@ defmodule Atanor.CLI do
         errors ->
           left = Enum.map_join(errors, ", ", &"#{&1["cell"]} (#{&1["reason"]})")
           {:error, "drain left #{length(errors)} cells to their leases, #{summary}: #{left}"}
+      end
+    end
+  end
+
+  defp reconcile_alarms(conn, opts) do
+    body = if opts[:namespace], do: %{namespace: opts[:namespace]}, else: %{}
+
+    with {:ok, report} <- Client.request(conn, :post, "/alarms/reconcile", json: body) do
+      summary =
+        "#{report["cells_scanned"]} cells scanned, #{report["alarms_checked"]} alarms checked, " <>
+          "#{report["alarms_repaired"]} repaired, #{report["jobs_rearmed"]} jobs rearmed"
+
+      case report["errors"] do
+        [] ->
+          {:ok, ["reconciled alarms: " <> summary]}
+
+        errors ->
+          failed = Enum.map_join(errors, ", ", &"#{&1["cell"]} (#{&1["reason"]})")
+          {:error, "reconcile failed on #{length(errors)} cells (#{summary}): #{failed}"}
       end
     end
   end

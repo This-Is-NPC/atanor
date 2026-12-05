@@ -50,6 +50,13 @@ defmodule Atanor.Alarms do
   def jobs_worker?(_), do: false
 
   @doc false
+  # Only the reserved `@jobs` row stores an index nonce in its payload; user
+  # alarms store worker payloads and have no nonce in their index key.
+  @spec row_nonce(String.t(), binary | nil) :: String.t() | nil
+  def row_nonce(@jobs_worker, nonce) when is_binary(nonce) and nonce != "", do: nonce
+  def row_nonce(_worker, _payload), do: nil
+
+  @doc false
   @spec table() :: String.t()
   def table, do: @table
 
@@ -514,6 +521,26 @@ defmodule Atanor.Alarms do
   def put_index(store, config, at_ms, worker, id, nonce \\ nil) do
     key = index_key(at_ms, worker, id, config.alarms.shards, nonce)
     with {:ok, _} <- Store.put(store, key, Integer.to_string(now_ms(config))), do: :ok
+  end
+
+  @doc false
+  # Ensures the store holds the index entry of an existing `_atanor_alarms` row:
+  # one `HEAD` checks it, and `put_index` recreates it only when missing.
+  @spec heal_index(Store.t(), Atanor.Config.t(), String.t(), integer, String.t(), String.t() | nil) ::
+          :ok | :healed | {:error, term}
+  def heal_index(store, config, id, at_ms, worker, nonce \\ nil) do
+    key = index_key(at_ms, worker, id, config.alarms.shards, nonce)
+
+    case Store.head(store, key) do
+      {:ok, _etag, _meta} ->
+        :ok
+
+      {:error, :not_found} ->
+        with :ok <- put_index(store, config, at_ms, worker, id, nonce), do: :healed
+
+      {:error, reason} ->
+        {:error, reason}
+    end
   end
 
   defp config(instance), do: Registry.config(instance)
