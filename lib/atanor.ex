@@ -152,7 +152,10 @@ defmodule Atanor do
       move take part in no other), `:max_moves` (1, moves in progress in the
       cluster), `:move_timeout_ms` (15 000),
       `:release_deadline_ms` (nil: a move compacts for the node's
-      `compaction: [release_deadline_ms:]`; or a non-negative integer), `:stale_ms` (5000, a node not heard
+      `compaction: [release_deadline_ms:]`; or a non-negative integer),
+      `:pre_warm` (true: pre-warm the target's local cache before cutover),
+      `:pre_compact` (true: run best-effort tail compaction before cutover),
+      `:pre_warm_timeout_ms` (nil: bounded by `:move_timeout_ms`; or a positive integer), `:stale_ms` (5000, a node not heard
       from this long is not a target), `:max_tracked` (100 hot cells per node),
       `:tags` (labels of this node, a list of strings) and `:affinity`
       (`[{namespace, tag}]`: hot cells of the namespace go to a node with the tag),
@@ -368,19 +371,33 @@ defmodule Atanor do
       `replicas: [poll_max_ms: 5_000]`, the longest time between refreshes of an idle
       replica, and `query: [reflink: true]`, copy-on-write clones for cached
       replicas, pass through unchecked).
+      Top-level Alambique options also checked at start: `:preset` (`nil`,
+      `:high_density`, `:low_latency` or `:low_memory`), `:memory_budget_bytes`
+      and `:disk_budget_bytes` (`nil` or positive integer; when set, Atanor
+      leaves the corresponding `awake` or `wal`/`local_cache` derivation to
+      Alambique), `:cell_options` (`nil`, `{module, function}` or `{module,
+      function, extra_args}`), `:cell_options_timeout_ms` (`nil` or positive
+      integer below the lease renewal interval), `:cell_options_invalid`
+      (`:fallback` or `:refuse`) and `:encryption` (`false`, `nil` or
+      `[provider: {module, config}, allow_plaintext: true | false]`).
       A request that reads with `consistency: {:bounded, ms}` is answered from a
       replica only when `:replicas` is on.
-      The limits of Alambique are checked too (a known key, a positive integer)
-      and keep Alambique's defaults: `sql: [statement_timeout_ms: 10_000,
+      The limits of Alambique are checked too and keep Alambique's defaults:
+      `sql: [statement_timeout_ms: 10_000,
       script_timeout_ms: 60_000, max_result_rows: 100_000, max_result_bytes: 67_108_864,
-      max_concurrent_statements: max(dirty IO schedulers - 2, min(dirty IO schedulers, 2))]`
+      max_concurrent_statements: max(dirty IO schedulers - 2, min(dirty IO schedulers, 2)),
+      orphan_frames: :stop, locking_mode: :normal]`
       (Alambique's default; a value you give wins; the daemon sizes the dirty IO schedulers to the CPU quota,
       `rel/env.sh.eex`) (a statement over
       one gives the worker `{:error, :statement_timeout}` or
       `{:error, :result_too_large}`; a read over the concurrent limit gets
-      `{:error, :busy}`; `script_timeout_ms` bounds migrations and scripts), `awake: [max_cells: 20_000, max_wakes: 256,
+      `{:error, :busy}`; `script_timeout_ms` bounds migrations and scripts;
+      `locking_mode: :exclusive` needs `lazy_restore: false`, no `idle_close_after_ms`
+      and `feed: [hand_over:]` other than `:sender`), `awake: [max_cells: 20_000, max_wakes: 256,
       max_pending: 10_000, cache_kib: 512, max_bytes: nil, idle_cache_after_ms: nil,
-      idle_cache_kib: 64, idle_gc: true, track_bytes: true]` (`cache_kib` is the SQLite
+      idle_close_after_ms: nil, idle_cache_kib: 64, lookaside_bytes: 512, lookaside_count: 16,
+      idle_gc: true, track_bytes: true, cell_cache_kib_max: nil,
+      cell_idle_timeout_ms_min: nil, cell_idle_timeout_ms_max: nil]` (`cache_kib` is the SQLite
       page cache of each awake cell; `max_bytes` hibernates the least used cells
       before the memory of the awake ones passes it, and is derived from `:memory`
       below unless you give it, `nil` meaning no ceiling; a call that cannot be
@@ -425,8 +442,13 @@ defmodule Atanor do
       604_800_000`, `snapshot_keep_ms: 259_200_000`, `delete_superseded: true`
       and `max_level: 2`; `restore` takes `edge_bytes: 65_536`,
       `fetch_concurrency: 16` and `max_inflight_bytes: 67_108_864`; `lazy_restore`
-      takes `min_bytes: 4_194_304` (or is `false`), `concurrency`, `batch_bytes`
-      and `miss_pages`. All keep Alambique's defaults and are checked at start.
+      takes `min_bytes: 4_194_304` (or is `false`), `concurrency`, `batch_bytes`,
+      `miss_pages`, `verify_bytes`, `verify_reads`, `verify_writes`, `page_sidecar`
+      (`false`) and `mode` (`:ranged` or `:whole`). `feed` also takes `hand_over`
+      (`:cell`, `:sender` or `:native`), `reader_close` (`:after_read` or
+      `:after_burst`, only with `:sender`), `reader_cache_kib` (only with
+      `:sender`), `cleanup`, `cleanup_after_ms`, `cleanup_rows` and
+      `hand_over_rows`. All keep Alambique's defaults and are checked at start.
 
   The WASM engine settings (`:threads`, `:queue`, `:timeout_ms`,
   `:memory_bytes`, `:stderr_bytes`, `:table_elements`, ...) are in the
