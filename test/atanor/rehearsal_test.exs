@@ -589,4 +589,38 @@ defmodule Atanor.RehearsalTest do
       end
     end
   end
+
+  describe "Alambique.clone/4 semantics" do
+    test "clones an awake cell without disturbing its owner, writes store objects, and snapshots only replicated txid" do
+      node = start()
+      al = alambique(node)
+
+      # Wake and write to live cell without hibernating it
+      assert {:ok, _} = Atanor.Cell.execute(node.name, {"notes", "src"}, "INSERT INTO notes (body) VALUES ('v1')")
+      assert {:ok, %{txid: before_txid}} = Alambique.position(al, "notes.src")
+      assert {:ok, owner_before} = Alambique.owner(al, "notes.src")
+
+      # Clone while source stays awake
+      assert {:ok, %{source: "notes.src", target: "notes.dst", txid: cloned_txid}} =
+               Alambique.clone(al, "notes.src", "notes.dst")
+
+      assert cloned_txid == before_txid
+      assert {:ok, ^owner_before} = Alambique.owner(al, "notes.src")
+
+      # Never overwrites an existing target
+      assert {:error, :already_exists} = Alambique.clone(al, "notes.src", "notes.dst")
+
+      # Source and target diverge independently after the cut point
+      assert {:ok, _} = Atanor.Cell.execute(node.name, {"notes", "src"}, "INSERT INTO notes (body) VALUES ('v2')")
+      assert {:ok, %{rows: [["v1"]]}} = Atanor.Cell.query(node.name, {"notes", "dst"}, "SELECT body FROM notes")
+
+      assert {:ok, %{rows: [["v1"], ["v2"]]}} =
+               Atanor.Cell.query(node.name, {"notes", "src"}, "SELECT body FROM notes ORDER BY id")
+
+      # Clone wrote target objects in the store; Rehearsal does not create store cells
+      {mod, cfg} = node.store
+      {:ok, keys, _} = mod.list(cfg, "", nil, 1_000)
+      assert Enum.any?(keys, &String.contains?(&1, "notes.dst"))
+    end
+  end
 end
