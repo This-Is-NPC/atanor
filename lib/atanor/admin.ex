@@ -33,7 +33,7 @@ defmodule Atanor.Admin do
   alias Atanor.{Cell, Deployments, Jobs, Manifest, Overview, Registry, Rehearsal, Restore, Sweeps}
   alias Atanor.Deployments.{Head, Service, Versions}
   alias Atanor.HTTP.Deadline
-  alias Atanor.Sweeps.Undo
+  alias Atanor.Sweeps.{Reshard, Undo}
   alias Atanor.TCP.TLS
 
   @doc "Name of the admin listener process of the instance."
@@ -113,6 +113,15 @@ defmodule Atanor.Admin do
   defp permission(%{method: "POST", path_info: ["tokens", id, "revoke"]}),
     do: {:cluster, %{"action" => "token.revoke", "target" => id}}
 
+  defp permission(%{method: "POST", path_info: ["partitions", ns, "reshard"]}),
+    do: {:cluster, %{"action" => "partition.reshard", "target" => ns}}
+
+  defp permission(%{method: "POST", path_info: ["reshards", id, "resume"]}),
+    do: {:cluster, %{"action" => "partition.reshard.resume", "target" => id}}
+
+  defp permission(%{method: "POST", path_info: ["reshards", id, "cancel"]}),
+    do: {:cluster, %{"action" => "partition.reshard.cancel", "target" => id}}
+
   defp permission(_conn), do: {:cluster, nil}
 
   # The listener opens before the node has loaded its deployments (design §2.1):
@@ -133,6 +142,15 @@ defmodule Atanor.Admin do
   defp route(%{method: "POST", path_info: ["auth", "keys", "flush"]} = conn, name), do: flush_keys(conn, name)
 
   defp route(%{method: "POST", path_info: ["alarms", "reconcile"]} = conn, name), do: reconcile_alarms(conn, name)
+
+  defp route(%{method: "POST", path_info: ["partitions", ns, "reshard"]} = conn, name),
+    do: start_reshard(conn, name, ns)
+
+  defp route(%{method: "POST", path_info: ["reshards", id, "resume"]} = conn, name),
+    do: resume_reshard(conn, name, id)
+
+  defp route(%{method: "POST", path_info: ["reshards", id, "cancel"]} = conn, name),
+    do: cancel_reshard(conn, name, id)
 
   defp route(%{method: "POST", path_info: ["listeners", listener, "reload-tls"]} = conn, name),
     do: reload_tls(conn, name, listener)
@@ -197,6 +215,9 @@ defmodule Atanor.Admin do
   defp get(conn, ["jobs", ns, key, id], name), do: job(conn, name, ns, key, id)
   defp get(conn, ["rehearsals"], name), do: rehearsals(conn, name, fetch_query_params(conn).query_params)
   defp get(conn, ["rehearsals", id], name), do: rehearsal(conn, name, id)
+  defp get(conn, ["partitions", ns], name), do: partition_status(conn, name, ns)
+  defp get(conn, ["reshards"], name), do: reshards(conn, name, fetch_query_params(conn).query_params)
+  defp get(conn, ["reshards", id], name), do: reshard_get(conn, name, id)
   defp get(conn, ["operations"], name), do: operations(conn, name, fetch_query_params(conn).query_params)
   defp get(conn, ["operations", id], name), do: operation(conn, name, id)
   defp get(conn, ["operations", id, "undo"], name), do: undo_report(conn, name, id)
@@ -563,6 +584,100 @@ defmodule Atanor.Admin do
 
   defp rehearsal_error(conn, {:store, reason}),
     do: json(conn, 503, store_unavailable_body(reason))
+
+  # Online partition resharding (design §4.2).
+  defp partition_status(conn, name, ns) do
+    case Reshard.status(name, ns) do
+      {:ok, status} -> json(conn, 200, status)
+      {:error, :invalid_namespace} -> json(conn, 400, %{error: "invalid_namespace"})
+      {:error, :not_partitioned} -> json(conn, 404, %{error: "not_partitioned"})
+      {:error, {:store, reason}} -> store_unavailable(conn, reason)
+    end
+  end
+
+  defp reshards(conn, name, params) do
+    with_limit(conn, name, params, fn limit ->
+      case Reshard.list(name, limit) do
+        {:ok, records} -> json(conn, 200, %{reshards: records})
+        {:error, {:store, reason}} -> store_unavailable(conn, reason)
+      end
+    end)
+  end
+
+  defp reshard_get(conn, name, id) do
+    case Reshard.get(name, id) do
+      {:ok, record} -> json(conn, 200, record)
+      {:error, :not_found} -> json(conn, 404, %{error: "not_found"})
+      {:error, {:store, reason}} -> store_unavailable(conn, reason)
+    end
+  end
+
+  defp start_reshard(conn, name, ns) do
+    event = %{"action" => "partition.reshard", "target" => ns}
+    action(conn, name, :reshard_start, ns)
+
+    case read_optional_json(conn) do
+      {:ok, attrs, conn} ->
+        case Reshard.start(name, ns, Map.drop(attrs, ["prune_fun", "sync"])) do
+          {:ok, record} -> audited(conn, name, event, 202, record)
+          {:error, error} -> reshard_error(conn, name, event, error)
+        end
+
+      {:error, conn} ->
+        audited(conn, name, event, 400, %{error: "invalid_json"})
+    end
+  end
+
+  defp resume_reshard(conn, name, id) do
+    event = %{"action" => "partition.reshard.resume", "target" => id}
+    action(conn, name, :reshard_resume, id)
+
+    case Reshard.resume(name, id) do
+      {:ok, %{"state" => "done"} = record} -> audited(conn, name, event, 200, record)
+      {:ok, record} -> audited(conn, name, event, 202, record)
+      {:error, error} -> reshard_error(conn, name, event, error)
+    end
+  end
+
+  defp cancel_reshard(conn, name, id) do
+    event = %{"action" => "partition.reshard.cancel", "target" => id}
+    action(conn, name, :reshard_cancel, id)
+
+    case Reshard.cancel(name, id) do
+      {:ok, record} -> audited(conn, name, event, 200, record)
+      {:error, error} -> reshard_error(conn, name, event, error)
+    end
+  end
+
+  defp reshard_error(conn, name, event, :invalid_namespace),
+    do: audited(conn, name, event, 400, %{error: "invalid_namespace"})
+
+  defp reshard_error(conn, name, event, :not_partitioned),
+    do: audited(conn, name, event, 400, %{error: "not_partitioned"})
+
+  defp reshard_error(conn, name, event, {:invalid, message}),
+    do: audited(conn, name, event, 400, %{error: "invalid_request", reason: message})
+
+  defp reshard_error(conn, name, event, :not_found),
+    do: audited(conn, name, event, 404, %{error: "not_found"})
+
+  defp reshard_error(conn, name, event, :already_running),
+    do: audited(conn, name, event, 409, %{error: "already_running"})
+
+  defp reshard_error(conn, name, event, :invalid_state),
+    do: audited(conn, name, event, 409, %{error: "invalid_state"})
+
+  defp reshard_error(conn, name, event, {:max_partitions_exceeded, ns, current, target}),
+    do:
+      audited(conn, name, event, 409, %{
+        error: "max_partitions_exceeded",
+        namespace: ns,
+        current: current,
+        target: target
+      })
+
+  defp reshard_error(conn, name, event, {:store, reason}),
+    do: audited(conn, name, event, 503, store_unavailable_body(reason))
 
   # Deploys (design §5.4, §10.2): the bucket is written by the node, not by the caller.
   defp upload(conn, name, worker) do

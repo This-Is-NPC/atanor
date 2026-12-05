@@ -164,6 +164,63 @@ defmodule Atanor.CLI do
       ]
     },
     %{
+      name: "reshard start",
+      args: "NAMESPACE",
+      summary: "Start an online n -> 2n partition reshard for a partitioned namespace.",
+      doc:
+        "Needs `cluster:admin`. Fences writes on the current epoch, flushes source shards, clones each shard into two fresh epoch-qualified target shards, prunes configured tables and re-keys alarms and jobs, then atomically flips the partition epoch.",
+      options: [
+        %{
+          flag: :prune,
+          type: :keep,
+          arg: "TABLE:COLUMN",
+          doc: "Prune rows in TABLE by hashing COLUMN into the new 2n shards; repeatable."
+        },
+        %{
+          flag: :job_key,
+          type: :string,
+          arg: "MODE",
+          doc: "How jobs split across child shards: `payload` or `json:<field>` (default: primary child)."
+        },
+        %{
+          flag: :alarm_key,
+          type: :string,
+          arg: "MODE",
+          doc: "How user alarms split across child shards: `payload` or `json:<field>` (default: primary child)."
+        }
+      ]
+    },
+    %{
+      name: "reshard status",
+      args: "[RESHARD_ID]",
+      summary: "Show partition layout for a namespace, one reshard record, or recent reshards.",
+      doc:
+        "Needs `cluster:admin`. With RESHARD_ID prints that reshard's phase and conservation summary; with `--namespace` prints the namespace's active epoch, fence state, and pending reshard; without either lists recent reshards.",
+      options: [
+        %{
+          flag: :namespace,
+          type: :string,
+          arg: "NAMESPACE",
+          doc: "Show the active partition layout for this namespace."
+        },
+        %{flag: :limit, type: :integer, arg: "N", doc: "Reshards to list when no id or namespace is given."}
+      ]
+    },
+    %{
+      name: "reshard resume",
+      args: "RESHARD_ID",
+      summary: "Resume a stalled or interrupted reshard.",
+      doc: "Needs `cluster:admin`. Claims the reshard lease and continues idempotently from its last checkpoint.",
+      options: []
+    },
+    %{
+      name: "reshard cancel",
+      args: "RESHARD_ID",
+      summary: "Cancel a reshard before its epoch flip and lift the write fence.",
+      doc: "Needs `cluster:admin`. Refused once the namespace has flipped to the new epoch.",
+      options: []
+    },
+    %{
       name: "token create",
       args: "NAME --scope SCOPE",
       summary: "Create a scoped token and print its secret once.",
@@ -314,7 +371,7 @@ defmodule Atanor.CLI do
     end
   end
 
-  defp command_name([group, sub | rest]) when group in ["token", "alarms"] and not is_nil(sub),
+  defp command_name([group, sub | rest]) when group in ["token", "alarms", "reshard"] and not is_nil(sub),
     do: {group <> " " <> sub, rest}
 
   defp command_name([name | rest]), do: {name, rest}
@@ -367,6 +424,21 @@ defmodule Atanor.CLI do
 
   defp run_command("alarms reconcile", opts, [], ctx),
     do: with_conn(opts, ctx, :reconcile, &reconcile_alarms(&1, opts))
+
+  defp run_command("reshard start", opts, [ns], ctx) do
+    with {:ok, body} <- build_reshard_body(opts) do
+      with_conn(opts, ctx, :request, &reshard_start(&1, ns, body))
+    end
+  end
+
+  defp run_command("reshard status", opts, args, ctx) when length(args) <= 1,
+    do: with_conn(opts, ctx, :request, &reshard_status(&1, args, opts))
+
+  defp run_command("reshard resume", opts, [id], ctx),
+    do: with_conn(opts, ctx, :request, &reshard_resume(&1, id))
+
+  defp run_command("reshard cancel", opts, [id], ctx),
+    do: with_conn(opts, ctx, :request, &reshard_cancel(&1, id))
 
   defp run_command("token create", opts, [name], ctx), do: with_conn(opts, ctx, :request, &token_create(&1, name, opts))
   defp run_command("token list", opts, [], ctx), do: with_conn(opts, ctx, :request, &token_list(&1, opts))
@@ -841,6 +913,118 @@ defmodule Atanor.CLI do
           {:error, "reconcile failed on #{length(errors)} cells (#{summary}): #{failed}"}
       end
     end
+  end
+
+  defp build_reshard_body(opts) do
+    with {:ok, prune} <- parse_cli_prune(Keyword.get_values(opts, :prune)),
+         {:ok, job_key} <- parse_cli_key_mode(opts[:job_key], "--job-key"),
+         {:ok, alarm_key} <- parse_cli_key_mode(opts[:alarm_key], "--alarm-key") do
+      body =
+        %{}
+        |> maybe_put("prune", if(prune != [], do: prune))
+        |> maybe_put("job_key", job_key)
+        |> maybe_put("alarm_key", alarm_key)
+
+      {:ok, body}
+    end
+  end
+
+  defp reshard_start(conn, ns, body) do
+    with {:ok, record} <- Client.request(conn, :post, "/partitions/#{ns}/reshard", json: body) do
+      {:ok, [format_reshard_line(record)]}
+    end
+  end
+
+  defp reshard_status(conn, [id], _opts) do
+    with {:ok, record} <- Client.request(conn, :get, "/reshards/#{id}") do
+      {:ok, format_reshard_detail(record)}
+    end
+  end
+
+  defp reshard_status(conn, [], opts) do
+    case opts[:namespace] do
+      nil -> reshard_list(conn, opts)
+      ns -> reshard_namespace_status(conn, ns)
+    end
+  end
+
+  defp reshard_list(conn, opts) do
+    query = Enum.reject([limit: opts[:limit]], &is_nil(elem(&1, 1)))
+
+    with {:ok, %{"reshards" => records}} <- Client.request(conn, :get, "/reshards", query: query) do
+      {:ok, if(records == [], do: ["no reshards"], else: Enum.map(records, &format_reshard_line/1))}
+    end
+  end
+
+  defp reshard_namespace_status(conn, ns) do
+    with {:ok, status} <- Client.request(conn, :get, "/partitions/#{ns}") do
+      fenced = if status["fenced_epoch"] != nil, do: "fenced epoch #{status["fenced_epoch"]}", else: "unfrozen"
+      base = ["#{status["namespace"]}: epoch #{status["epoch"]}, #{status["partitions"]} partitions (#{fenced})"]
+      pending = if status["reshard"], do: ["pending: " <> format_reshard_line(status["reshard"])], else: []
+      {:ok, base ++ pending}
+    end
+  end
+
+  defp reshard_resume(conn, id) do
+    with {:ok, record} <- Client.request(conn, :post, "/reshards/#{id}/resume") do
+      {:ok, [format_reshard_line(record)]}
+    end
+  end
+
+  defp reshard_cancel(conn, id) do
+    with {:ok, record} <- Client.request(conn, :post, "/reshards/#{id}/cancel") do
+      {:ok, [format_reshard_line(record)]}
+    end
+  end
+
+  defp parse_cli_prune(values) do
+    Enum.reduce_while(values, {:ok, []}, fn spec, {:ok, acc} ->
+      case String.split(spec, ":", parts: 2) do
+        [table, col] when table != "" and col != "" ->
+          {:cont, {:ok, [%{"table" => table, "key_column" => col} | acc]}}
+
+        _ ->
+          {:halt, {:usage, "--prune must be TABLE:COLUMN, got #{inspect(spec)}"}}
+      end
+    end)
+    |> case do
+      {:ok, acc} -> {:ok, Enum.reverse(acc)}
+      error -> error
+    end
+  end
+
+  defp parse_cli_key_mode(nil, _flag), do: {:ok, nil}
+  defp parse_cli_key_mode("payload", _flag), do: {:ok, "payload"}
+  defp parse_cli_key_mode("json:" <> field, _flag) when field != "", do: {:ok, %{"json" => field}}
+
+  defp parse_cli_key_mode(other, flag),
+    do: {:usage, "#{flag} must be `payload` or `json:<field>`, got #{inspect(other)}"}
+
+  defp maybe_put(map, _key, nil), do: map
+  defp maybe_put(map, key, val), do: Map.put(map, key, val)
+
+  defp format_reshard_line(r) do
+    "#{r["id"]}  #{r["namespace"]}  #{r["from_partitions"]}->#{r["to_partitions"]} (epoch #{r["from_epoch"]}->#{r["to_epoch"]})  #{r["state"]} (#{r["phase"]})"
+  end
+
+  defp format_reshard_detail(r) do
+    lines = [format_reshard_line(r)]
+
+    lines =
+      case r["summary"] do
+        %{} = s ->
+          lines ++
+            [
+              "shards: #{s["cloned_shards"]}/#{s["source_shards"]} cloned (#{s["empty_shards"]} empty), " <>
+                "jobs #{s["jobs_before"]}->#{s["jobs_after"]}, alarms #{s["alarms_before"]}->#{s["alarms_after"]}, " <>
+                "conserved #{s["conserved"]}"
+            ]
+
+        _ ->
+          lines
+      end
+
+    if r["error"], do: lines ++ ["error: #{r["error"]}"], else: lines
   end
 
   defp token_create(conn, name, opts) do
