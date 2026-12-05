@@ -21,7 +21,8 @@ defmodule Atanor.Manifest do
 
   alias Atanor.{Cell, Partition}
 
-  @type migration :: {pos_integer, [String.t()]}
+  @type migration_statement :: String.t() | {:file, String.t()}
+  @type migration :: {pos_integer, [migration_statement]}
   @type route ::
           {:http, host :: String.t(), path :: String.t()}
           | {:tcp, listener :: String.t(), protocol :: :thousand_island | :ranch}
@@ -160,9 +161,21 @@ defmodule Atanor.Manifest do
     }
   end
 
-  @doc "The normalized manifest as JSON with sorted keys, the same for equal manifests."
+  @doc "The canonical manifest as JSON with sorted keys, the same for equal manifests."
   @spec canonical_json(t) :: binary
   def canonical_json(%__MODULE__{} = m), do: m |> to_map() |> sorted() |> Jason.encode!()
+
+  @doc false
+  @spec first_migration_file(t) :: String.t() | nil
+  def first_migration_file(%__MODULE__{cells: cells}) do
+    cells
+    |> Enum.flat_map(fn {_ns, migrations} -> migrations end)
+    |> Enum.flat_map(fn {_version, statements} -> statements end)
+    |> Enum.find_value(fn
+      {:file, path} -> path
+      _ -> nil
+    end)
+  end
 
   @doc "Renders an error returned by `parse/1`."
   @spec format_error({:invalid_manifest, list, term}) :: String.t()
@@ -177,8 +190,19 @@ defmodule Atanor.Manifest do
   defp reason({:expected, what}), do: "must be #{what}"
   defp reason(other), do: inspect(other)
 
-  defp cell_map(migrations, nil), do: %{"migrations" => Enum.map(migrations, &Tuple.to_list/1)}
+  defp cell_map(migrations, nil) do
+    %{
+      "migrations" =>
+        Enum.map(migrations, fn {version, statements} ->
+          [version, Enum.map(statements, &statement_to_map/1)]
+        end)
+    }
+  end
+
   defp cell_map(migrations, n), do: migrations |> cell_map(nil) |> Map.put("partitions", n)
+
+  defp statement_to_map({:file, path}), do: %{"file" => path}
+  defp statement_to_map(sql) when is_binary(sql), do: sql
 
   defp route_map({:http, host, path}), do: %{"http" => %{"host" => host, "path" => path}}
   defp route_map({:tcp, listener, :thousand_island}), do: %{"tcp" => %{"listener" => listener}}
@@ -442,10 +466,13 @@ defmodule Atanor.Manifest do
 
   defp migrations(_, path), do: expected(path, "a list of [version, sql] pairs")
 
+  @migration_what ~s(a SQL statement, a {"file": "relative/path.sql"} reference, or a non-empty list of them)
+  @migration_file_what "a relative .sql path without . or .. segments"
+
   defp migration([version, sql], version, path) do
-    case statements(sql) do
+    case statements(sql, path ++ [1]) do
       {:ok, statements} -> {:ok, {version, statements}}
-      :error -> expected(path ++ [1], "a SQL statement or a non-empty list of statements")
+      {:error, _} = error -> error
     end
   end
 
@@ -454,12 +481,58 @@ defmodule Atanor.Manifest do
 
   defp migration(_, _, path), do: expected(path, "a [version, sql] pair")
 
-  defp statements(sql) when is_binary(sql) and sql != "", do: {:ok, [sql]}
+  defp statements(sql, _path) when is_binary(sql) and sql != "", do: {:ok, [sql]}
 
-  defp statements([_ | _] = list),
-    do: if(Enum.all?(list, &(is_binary(&1) and &1 != "")), do: {:ok, list}, else: :error)
+  defp statements(%{} = ref, path) do
+    with {:ok, file} <- migration_file_ref(ref, path), do: {:ok, [{:file, file}]}
+  end
 
-  defp statements(_), do: :error
+  defp statements([_ | _] = list, path) do
+    list
+    |> Enum.with_index()
+    |> Enum.reduce_while({:ok, []}, fn {item, index}, {:ok, acc} ->
+      case statement_item(item, path, index) do
+        {:ok, stmt} -> {:cont, {:ok, [stmt | acc]}}
+        {:error, _} = error -> {:halt, error}
+      end
+    end)
+    |> case do
+      {:ok, acc} -> {:ok, Enum.reverse(acc)}
+      error -> error
+    end
+  end
+
+  defp statements(_, path), do: expected(path, @migration_what)
+
+  defp statement_item(sql, _path, _index) when is_binary(sql) and sql != "", do: {:ok, sql}
+
+  defp statement_item(%{} = ref, path, index) do
+    with {:ok, file} <- migration_file_ref(ref, path ++ [index]), do: {:ok, {:file, file}}
+  end
+
+  defp statement_item(_, path, _index), do: expected(path, @migration_what)
+
+  defp migration_file_ref(ref, path) do
+    with :ok <- keys(ref, ["file"], path),
+         do: required(ref, "file", path, &migration_file/2)
+  end
+
+  defp migration_file(value, path) do
+    if migration_file_path?(value), do: {:ok, value}, else: expected(path, @migration_file_what)
+  end
+
+  defp migration_file_path?(value) when is_binary(value) and value != "" do
+    not String.starts_with?(value, "/") and
+      not String.contains?(value, ["\\", <<0>>]) and
+      String.ends_with?(value, ".sql") and
+      valid_migration_segments?(String.split(value, "/"))
+  end
+
+  defp migration_file_path?(_), do: false
+
+  defp valid_migration_segments?(segments) do
+    Enum.all?(segments, &(&1 not in ["", ".", ".."])) and List.last(segments) != ".sql"
+  end
 
   defp routes(list, path) when is_list(list) do
     list

@@ -75,8 +75,14 @@ defmodule Atanor.Dev do
   end
 
   defp deploy_all(name, workers) do
-    Enum.reduce_while(workers, :ok, fn manifest, :ok ->
-      case deploy(name, manifest) do
+    Enum.reduce_while(workers, :ok, fn entry, :ok ->
+      {manifest, dir} =
+        case entry do
+          {manifest, dir} when is_map(manifest) and is_binary(dir) -> {manifest, dir}
+          manifest when is_map(manifest) -> {manifest, "."}
+        end
+
+      case deploy(name, manifest, dir) do
         {:ok, _} -> {:cont, :ok}
         {:error, reason} -> {:halt, {:error, {:worker_not_deployed, manifest["name"], reason}}}
       end

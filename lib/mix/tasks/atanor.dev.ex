@@ -85,7 +85,7 @@ defmodule Mix.Tasks.Atanor.Dev do
     store = store!(opts[:store])
     port = opts[:port] || 4000
     data_dir = opts[:data_dir] || temp_dir(port)
-    workers = opts |> manifest_paths() |> Enum.map(&read_manifest!/1)
+    workers = opts |> manifest_paths() |> Enum.map(&{read_manifest!(&1), Path.dirname(&1)})
 
     start_opts = [
       port: port,

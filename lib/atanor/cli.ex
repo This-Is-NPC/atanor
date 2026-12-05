@@ -749,6 +749,18 @@ defmodule Atanor.CLI do
       {:error, {:component_unreadable, file, reason}} ->
         {:error, "cannot read the component #{file}: #{:file.format_error(reason)}"}
 
+      {:error, {:migration_path_outside_root, file}} ->
+        {:error, "migration file #{file} escapes the project directory"}
+
+      {:error, {:migration_unreadable, file, :not_a_regular_file}} ->
+        {:error, "migration file #{file} is not a regular file"}
+
+      {:error, {:migration_unreadable, file, reason}} ->
+        {:error, "cannot read migration file #{file}: #{:file.format_error(reason)}"}
+
+      {:error, {:invalid_migration_file, file, reason}} ->
+        {:error, "invalid migration file #{file}: #{reason}"}
+
       {:error, reason} ->
         {:error, "cannot build the package: #{inspect(reason)}"}
     end
