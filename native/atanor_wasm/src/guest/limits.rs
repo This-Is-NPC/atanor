@@ -1,6 +1,7 @@
 //! Resource caps, thread CPU measurement, call timing, and limit/trap classification.
 
 use std::fmt;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use rustler::NifMap;
@@ -150,6 +151,99 @@ pub fn thread_cpu() -> Duration {
     Duration::new(secs, nanos)
 }
 
+/// The CPU time this thread has used, in nanoseconds, from the kernel.
+pub fn thread_cpu_ns() -> u64 {
+    u64::try_from(thread_cpu().as_nanos())
+        .unwrap_or(u64::MAX)
+        .min(NOT_POLLING - 1)
+}
+
+const NOT_POLLING: u64 = u64::MAX;
+
+/// Per-guest active CPU time accumulator for guests multiplexed on a pinned worker thread.
+///
+/// Each guest is polled non-preemptively on one pinned `LocalSet` thread: `enter` records
+/// the thread's CPU clock at the start of a poll slice, `leave` banks that slice's CPU time,
+/// and `elapsed` sums banked slices plus the active slice without counting other guests that
+/// ran on the same thread while this guest was parked.
+pub struct CpuMeter {
+    accumulated_ns: AtomicU64,
+    slice_start_ns: AtomicU64,
+    yielded: AtomicBool,
+}
+
+impl Default for CpuMeter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CpuMeter {
+    pub fn new() -> Self {
+        Self {
+            accumulated_ns: AtomicU64::new(0),
+            slice_start_ns: AtomicU64::new(NOT_POLLING),
+            yielded: AtomicBool::new(false),
+        }
+    }
+
+    /// Starts a poll slice on the current OS thread; the returned guard banks it on drop.
+    pub fn enter(&self) -> SliceGuard<'_> {
+        self.yielded.store(false, Ordering::Relaxed);
+        self.slice_start_ns
+            .store(thread_cpu_ns(), Ordering::Relaxed);
+        SliceGuard(self)
+    }
+
+    /// Ends the current poll slice and banks its CPU time.
+    fn leave(&self) {
+        let start = self.slice_start_ns.swap(NOT_POLLING, Ordering::Relaxed);
+        if start != NOT_POLLING {
+            let delta = thread_cpu_ns().saturating_sub(start);
+            self.accumulated_ns.fetch_add(delta, Ordering::Relaxed);
+        }
+    }
+
+    /// Total CPU time consumed by this guest across completed slices and the active slice.
+    pub fn elapsed(&self) -> Duration {
+        let acc = self.accumulated_ns.load(Ordering::Relaxed);
+        let start = self.slice_start_ns.load(Ordering::Relaxed);
+        let current = if start != NOT_POLLING {
+            thread_cpu_ns().saturating_sub(start)
+        } else {
+            0
+        };
+        Duration::from_nanos(acc.saturating_add(current))
+    }
+
+    /// Marks the current poll as ending in a cooperative epoch yield rather than a wait.
+    pub fn mark_yielded(&self) {
+        self.yielded.store(true, Ordering::Relaxed);
+    }
+
+    /// Returns true if the last poll ended in a cooperative epoch yield, clearing the flag.
+    pub fn take_yielded(&self) -> bool {
+        self.yielded.swap(false, Ordering::Relaxed)
+    }
+}
+
+/// Ensures `CpuMeter::leave` runs when a poll yields or unwinds via panic.
+pub struct SliceGuard<'a>(&'a CpuMeter);
+
+impl SliceGuard<'_> {
+    /// Ends the slice without reading the thread CPU clock again (used when the guest finished).
+    pub fn disarm(self) {
+        self.0.slice_start_ns.store(NOT_POLLING, Ordering::Relaxed);
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for SliceGuard<'_> {
+    fn drop(&mut self) {
+        self.0.leave();
+    }
+}
+
 #[derive(Default)]
 pub struct Timing {
     pub instantiate_ns: u64,
@@ -167,10 +261,10 @@ impl Timing {
         cpu: Cpu,
         limits: &Limits,
         run0: Instant,
-        cpu_start: Duration,
+        meter: &CpuMeter,
     ) {
         self.run_ns = elapsed_ns(run0);
-        let cpu_elapsed = thread_cpu().saturating_sub(cpu_start);
+        let cpu_elapsed = meter.elapsed();
         self.cpu_ns = u64::try_from(cpu_elapsed.as_nanos()).unwrap_or(u64::MAX);
         self.memory_bytes = store.data().limiter.peak as u64;
         if cpu == Cpu::Fuel {
@@ -277,5 +371,75 @@ mod tests {
             thread_cpu().saturating_sub(start) >= Duration::from_millis(30),
             "spinning did not count as CPU time"
         );
+    }
+
+    fn spin_cpu(target: Duration) {
+        let start = thread_cpu();
+        let mut x = 0u64;
+        let give_up = Instant::now() + Duration::from_secs(10);
+        while thread_cpu().saturating_sub(start) < target && Instant::now() < give_up {
+            x = std::hint::black_box(x.wrapping_add(1));
+        }
+    }
+
+    #[test]
+    fn cpu_meter_excludes_other_guests_work_on_same_thread() {
+        let guest_a = CpuMeter::new();
+        let guest_b = CpuMeter::new();
+
+        {
+            let _a = guest_a.enter();
+            spin_cpu(Duration::from_millis(15));
+            assert!(guest_a.elapsed() >= Duration::from_millis(15));
+        }
+        let a_after_first = guest_a.elapsed();
+
+        // Guest B runs on the same OS thread while Guest A is parked.
+        {
+            let _b = guest_b.enter();
+            spin_cpu(Duration::from_millis(40));
+        }
+        assert!(guest_b.elapsed() >= Duration::from_millis(40));
+        assert_eq!(
+            guest_a.elapsed(),
+            a_after_first,
+            "Guest B's CPU work distorted Guest A's meter"
+        );
+
+        // Guest A resumes and runs another slice.
+        {
+            let _a = guest_a.enter();
+            spin_cpu(Duration::from_millis(15));
+        }
+        assert!(guest_a.elapsed() >= a_after_first + Duration::from_millis(15));
+        assert!(guest_a.elapsed() < a_after_first + Duration::from_millis(35));
+    }
+
+    #[test]
+    fn cpu_meter_banks_slice_on_panic_unwind() {
+        let meter = CpuMeter::default();
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = meter.enter();
+            spin_cpu(Duration::from_millis(15));
+            panic!("simulated guest panic");
+        }));
+        assert!(res.is_err());
+        let banked = meter.elapsed();
+        assert!(banked >= Duration::from_millis(15));
+        // Further CPU work on the same thread is not charged after unwind.
+        spin_cpu(Duration::from_millis(25));
+        assert_eq!(meter.elapsed(), banked);
+    }
+
+    #[test]
+    fn cpu_meter_tracks_cooperative_yield_flag() {
+        let meter = CpuMeter::new();
+        assert!(!meter.take_yielded());
+        meter.mark_yielded();
+        assert!(meter.take_yielded());
+        assert!(!meter.take_yielded());
+        meter.mark_yielded();
+        let _guard = meter.enter();
+        assert!(!meter.take_yielded());
     }
 }

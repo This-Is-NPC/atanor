@@ -1,18 +1,22 @@
-//! Which calls may run, and when (design 14.3): a counting gate for the calls
-//! in flight, and a gate for the right to run guest code.
+//! Which calls may run, and when (design 14.2): a counting gate for the calls
+//! in flight, and per-worker task tracking for the `threads` pinned worker threads.
 //!
 //! A guest that waits (sleeps, polls, waits for a host call or an outbound
-//! response) does not run, so it does not hold the right to run; it holds only
-//! a call slot and an idle thread.
+//! response) parks on its worker's `LocalSet` without holding worker activity
+//! or (up to `max_waiting`) a call slot.
 
+use std::cell::Cell;
 use std::future::Future;
 use std::pin::Pin;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
+use tokio::sync::Notify;
+
 use crate::engine::Queue;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
+use crate::guest::CpuMeter;
 
 /// At most `limit` slots are held at once.
 pub struct Gate {
@@ -154,68 +158,147 @@ impl Drop for Slot {
     }
 }
 
-type Acquire =
-    Pin<Box<dyn Future<Output = Result<OwnedSemaphorePermit, tokio::sync::AcquireError>>>>;
-
-/// Polls `inner` only while holding one of the permits, and gives the permit
-/// back whenever `inner` returns `Pending`: a pending guest is waiting, not
-/// running. Waiters are served in order.
-pub struct Running<F> {
-    permits: Arc<Semaphore>,
-    parker: Option<Parker>,
-    acquiring: Option<Acquire>,
-    inner: Pin<Box<F>>,
+/// Thread-local count of CPU-active (non-waiting) guest tasks on one `LocalSet` worker.
+#[derive(Clone)]
+pub struct WorkerLoad {
+    active: Rc<Cell<usize>>,
+    free: Rc<Notify>,
 }
 
-impl<F: Future> Running<F> {
-    pub fn new(permits: Arc<Semaphore>, parker: Option<Parker>, inner: F) -> Self {
+impl Default for WorkerLoad {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WorkerLoad {
+    pub fn new() -> Self {
+        Self {
+            active: Rc::new(Cell::new(0)),
+            free: Rc::new(Notify::new()),
+        }
+    }
+
+    pub fn active(&self) -> usize {
+        self.active.get()
+    }
+
+    pub fn acquire(&self) {
+        self.active.set(self.active.get().saturating_add(1));
+    }
+
+    pub fn release(&self) {
+        let next = self.active.get().saturating_sub(1);
+        self.active.set(next);
+        if next == 0 {
+            self.free.notify_one();
+        }
+    }
+
+    pub fn free_notify(&self) -> &Notify {
+        &self.free
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RunState {
+    Active,
+    Waiting,
+    Done,
+}
+
+/// Polls `inner` on a pinned worker `LocalSet` with per-slice CPU metering,
+/// panic containment, and slot parking while waiting.
+///
+/// Returns `Ok(output)` on normal completion and `Err(())` if `inner` panicked.
+pub struct Running<F> {
+    parker: Option<Parker>,
+    meter: Arc<CpuMeter>,
+    load: WorkerLoad,
+    state: RunState,
+    inner: Option<F>,
+}
+
+impl<F: Future + Unpin> Running<F> {
+    pub fn new(parker: Option<Parker>, meter: Arc<CpuMeter>, load: WorkerLoad, inner: F) -> Self {
+        load.acquire();
         Running {
-            permits,
             parker,
-            acquiring: None,
-            inner: Box::pin(inner),
+            meter,
+            load,
+            state: RunState::Active,
+            inner: Some(inner),
+        }
+    }
+
+    fn finish(&mut self) {
+        if let Some(inner) = self.inner.take() {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(inner)));
+        }
+        if self.state == RunState::Active {
+            self.state = RunState::Done;
+            self.load.release();
+        } else {
+            self.state = RunState::Done;
         }
     }
 }
 
-impl<F: Future> Future for Running<F> {
-    type Output = F::Output;
+impl<F> Drop for Running<F> {
+    fn drop(&mut self) {
+        if let Some(inner) = self.inner.take() {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(inner)));
+        }
+        if self.state == RunState::Active {
+            self.state = RunState::Done;
+            self.load.release();
+        } else {
+            self.state = RunState::Done;
+        }
+    }
+}
 
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
+impl<F: Future + Unpin> Future for Running<F> {
+    type Output = Result<F::Output, ()>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        // Woken: the call is runnable again, even if it still has to wait for a permit.
-        if let Some(parker) = &this.parker {
-            parker.unpark();
+        if this.state == RunState::Waiting {
+            this.state = RunState::Active;
+            this.load.acquire();
+            if let Some(parker) = &this.parker {
+                parker.unpark();
+            }
         }
-        let permit: Option<OwnedSemaphorePermit> = match this.acquiring.as_mut() {
-            Some(acquiring) => match acquiring.as_mut().poll(cx) {
-                Poll::Ready(res) => {
-                    this.acquiring = None;
-                    res.ok()
-                }
-                Poll::Pending => return Poll::Pending,
-            },
-            None => match this.permits.clone().try_acquire_owned() {
-                Ok(permit) => Some(permit),
-                Err(TryAcquireError::Closed) => None,
-                Err(TryAcquireError::NoPermits) => {
-                    let mut acquiring: Acquire = Box::pin(this.permits.clone().acquire_owned());
-                    match acquiring.as_mut().poll(cx) {
-                        Poll::Ready(res) => res.ok(),
-                        Poll::Pending => {
-                            this.acquiring = Some(acquiring);
-                            return Poll::Pending;
-                        }
-                    }
-                }
-            },
+        let Some(inner) = this.inner.as_mut() else {
+            return Poll::Ready(Err(()));
         };
-        let out = this.inner.as_mut().poll(cx);
-        drop(permit);
-        if let (Poll::Pending, Some(parker)) = (&out, &this.parker) {
-            parker.park();
+        let slice = this.meter.enter();
+        let outcome =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Pin::new(inner).poll(cx)));
+        match outcome {
+            Ok(Poll::Ready(val)) => {
+                slice.disarm();
+                this.finish();
+                Poll::Ready(Ok(val))
+            }
+            Ok(Poll::Pending) => {
+                drop(slice);
+                if !this.meter.take_yielded() {
+                    if let Some(parker) = &this.parker {
+                        parker.park();
+                    }
+                    this.state = RunState::Waiting;
+                    this.load.release();
+                }
+                Poll::Pending
+            }
+            Err(_) => {
+                slice.disarm();
+                this.finish();
+                Poll::Ready(Err(()))
+            }
         }
-        out
     }
 }
 
@@ -355,37 +438,132 @@ mod tests {
     }
 
     #[test]
-    fn a_waiting_future_does_not_hold_a_permit() {
-        let permits = Arc::new(Semaphore::new(1));
+    fn a_waiting_future_releases_worker_load_and_parks_its_slot() {
+        let gate = Gate::new(1);
+        let waits = Gate::new(1);
+        let pool = Arc::new(Queue::new(1, waits.clone()));
         runtime().block_on(async {
-            let sleeper = tokio::task::spawn_local;
             let local = tokio::task::LocalSet::new();
             local
                 .run_until(async {
-                    let sleeping = sleeper(Running::new(permits.clone(), None, async {
-                        tokio::time::sleep(Duration::from_millis(300)).await;
-                    }));
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                    // The sleeper is waiting: the only permit is free for another call.
+                    let load = WorkerLoad::new();
+                    let slot = gate
+                        .enter_parkable(Parking {
+                            waiting: waits.clone(),
+                            pool: pool.clone(),
+                        })
+                        .unwrap();
+                    pool.enter();
+                    let parker = slot.parker();
+                    let meter = Arc::new(CpuMeter::new());
+                    let sleeping = tokio::task::spawn_local(Running::new(
+                        parker,
+                        meter,
+                        load.clone(),
+                        Box::pin(async move {
+                            let _slot = slot;
+                            tokio::time::sleep(Duration::from_millis(200)).await;
+                        }),
+                    ));
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    // While sleeping, the task released worker load and parked its call slot.
+                    assert_eq!(load.active(), 0);
+                    assert_eq!(gate.held(), 0);
+                    assert_eq!(waits.held(), 1);
                     let started = std::time::Instant::now();
-                    Running::new(permits.clone(), None, async {}).await;
-                    assert!(started.elapsed() < Duration::from_millis(200));
-                    sleeping.await.unwrap();
+                    let res = Running::new(
+                        None,
+                        Arc::new(CpuMeter::new()),
+                        load.clone(),
+                        Box::pin(async {}),
+                    )
+                    .await;
+                    assert!(res.is_ok());
+                    assert!(started.elapsed() < Duration::from_millis(100));
+                    assert!(sleeping.await.unwrap().is_ok());
+                    pool.leave();
+                    assert_eq!(
+                        (load.active(), gate.held(), waits.held(), pool.busy()),
+                        (0, 0, 0, 0)
+                    );
                 })
                 .await;
         });
     }
 
     #[test]
-    fn a_running_future_keeps_its_permit_until_it_waits() {
-        let permits = Arc::new(Semaphore::new(1));
+    fn a_cooperative_yield_keeps_worker_load_and_does_not_park() {
+        let gate = Gate::new(1);
+        let waits = Gate::new(1);
+        let pool = Arc::new(Queue::new(1, waits.clone()));
         runtime().block_on(async {
-            let running = Running::new(permits.clone(), None, async {
-                // Never pending: holds the permit for its whole poll.
-                assert_eq!(permits.available_permits(), 0);
-            });
-            running.await;
-            assert_eq!(permits.available_permits(), 1);
+            let local = tokio::task::LocalSet::new();
+            local
+                .run_until(async {
+                    let load = WorkerLoad::new();
+                    let slot = gate
+                        .enter_parkable(Parking {
+                            waiting: waits.clone(),
+                            pool: pool.clone(),
+                        })
+                        .unwrap();
+                    pool.enter();
+                    let parker = slot.parker();
+                    let meter = Arc::new(CpuMeter::new());
+                    let yield_meter = meter.clone();
+                    let load_check = load.clone();
+                    let waits_check = waits.clone();
+                    let task = tokio::task::spawn_local(Running::new(
+                        parker,
+                        meter,
+                        load.clone(),
+                        Box::pin(async move {
+                            let _slot = slot;
+                            yield_meter.mark_yielded();
+                            tokio::task::yield_now().await;
+                        }),
+                    ));
+                    // Let the spawned task poll once and yield cooperatively.
+                    tokio::task::yield_now().await;
+                    assert_eq!(load_check.active(), 1);
+                    assert_eq!(waits_check.held(), 0);
+                    assert!(task.await.unwrap().is_ok());
+                    pool.leave();
+                    assert_eq!(load.active(), 0);
+                })
+                .await;
+        });
+    }
+
+    #[test]
+    fn a_panicking_future_is_contained_and_releases_load() {
+        runtime().block_on(async {
+            let local = tokio::task::LocalSet::new();
+            local
+                .run_until(async {
+                    let load = WorkerLoad::default();
+                    let res = Running::new(
+                        None,
+                        Arc::new(CpuMeter::new()),
+                        load.clone(),
+                        Box::pin(async {
+                            panic!("intentional panic");
+                        }),
+                    )
+                    .await;
+                    assert!(res.is_err());
+                    assert_eq!(load.active(), 0);
+                    let ok = Running::new(
+                        None,
+                        Arc::new(CpuMeter::new()),
+                        load.clone(),
+                        Box::pin(async { 42 }),
+                    )
+                    .await;
+                    assert_eq!(ok, Ok(42));
+                    assert_eq!(load.active(), 0);
+                })
+                .await;
         });
     }
 }

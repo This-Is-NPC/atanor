@@ -7,6 +7,7 @@ mod sockets;
 
 use std::sync::atomic::AtomicU8;
 use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rustler::{Encoder, LocalPid, OwnedEnv, Resource, ResourceArc};
@@ -24,13 +25,12 @@ use crate::stats;
 use crate::wire::Wire;
 
 pub use http::ReqData;
-pub use limits::{LimitHit, Limits};
+pub use limits::{CpuMeter, LimitHit, Limits};
 pub use sockets::{Incoming, SocketRequest};
 
 use http::Hooks;
 use limits::{
-    classify, elapsed_ns, error, http_ctx, limit, resource_table, thread_cpu, usize_limit, Limiter,
-    Timing,
+    classify, elapsed_ns, error, http_ctx, limit, resource_table, usize_limit, Limiter, Timing,
 };
 use sockets::HandlerOutcome;
 
@@ -214,7 +214,7 @@ impl WasiHttpView for State {
 }
 
 /// Runs a job and sends the result to the process that submitted it.
-pub async fn run(mut job: Job) {
+pub async fn run(mut job: Job, meter: Arc<CpuMeter>) {
     if !job.ticket.start() {
         // The caller gave up while the call was queued and has its answer: nothing to run or to report.
         stats::bump(&stats::REJECTED);
@@ -236,7 +236,7 @@ pub async fn run(mut job: Job) {
         Wire::Tuple(vec![Wire::atom("error"), Wire::atom("overloaded")])
     } else {
         stats::LIVE_INSTANCES.fetch_add(1, Relaxed);
-        let result = execute(runtime, &job, started, &mut timing, &mut stderr).await;
+        let result = execute(runtime, &job, started, &meter, &mut timing, &mut stderr).await;
         stats::LIVE_INSTANCES.fetch_sub(1, Relaxed);
         stats::add(&stats::INSTANTIATE_NS, timing.instantiate_ns);
         stats::add(&stats::CALL_NS, timing.run_ns);
@@ -288,7 +288,7 @@ fn build_store(
     link: Link,
     stderr: MemoryOutputPipe,
     wall_deadline: Instant,
-    cpu_start: Duration,
+    meter: Arc<CpuMeter>,
 ) -> Store<State> {
     let mut store = Store::new(
         engine,
@@ -315,10 +315,11 @@ fn build_store(
         if Instant::now() >= wall_deadline {
             return Err(wasmtime::Error::new(LimitHit::Timeout));
         }
-        if cpu == Cpu::Epoch && thread_cpu().saturating_sub(cpu_start) >= cpu_limit {
+        if cpu == Cpu::Epoch && meter.elapsed() >= cpu_limit {
             return Err(wasmtime::Error::new(LimitHit::Cpu));
         }
-        Ok(UpdateDeadline::Continue(1))
+        meter.mark_yielded();
+        Ok(UpdateDeadline::Yield(1))
     });
     if cpu == Cpu::Fuel {
         let _ = store.set_fuel(limits.fuel);
@@ -330,6 +331,7 @@ async fn execute(
     runtime: &Runtime,
     job: &Job,
     started: tokio::time::Instant,
+    meter: &Arc<CpuMeter>,
     timing: &mut Timing,
     stderr_out: &mut Vec<u8>,
 ) -> Wire {
@@ -342,7 +344,6 @@ async fn execute(
         deadline,
     };
     let stderr = MemoryOutputPipe::new(usize_limit(limits.stderr_bytes));
-    let cpu_start = thread_cpu();
     let store = build_store(
         &runtime.engine,
         runtime.cpu,
@@ -350,13 +351,13 @@ async fn execute(
         link,
         stderr.clone(),
         wall_deadline,
-        cpu_start,
+        meter.clone(),
     );
 
     let outcome = tokio::time::timeout_at(deadline, async {
         match &job.call {
-            Call::Http(req) => http::serve(job, req, store, runtime.cpu, cpu_start, timing).await,
-            _ => handler(job, store, runtime.cpu, cpu_start, timing).await,
+            Call::Http(req) => http::serve(job, req, store, runtime.cpu, meter, timing).await,
+            _ => handler(job, store, runtime.cpu, meter, timing).await,
         }
     })
     .await;
@@ -373,7 +374,7 @@ async fn handler(
     job: &Job,
     mut store: Store<State>,
     cpu: Cpu,
-    cpu_start: Duration,
+    meter: &CpuMeter,
     timing: &mut Timing,
 ) -> Wire {
     let outcome = match &job.call {
@@ -396,7 +397,7 @@ async fn handler(
         Ok(ok) => ok,
         Err(wire) => return wire,
     };
-    timing.finish(&store, cpu, &job.limits, run0, cpu_start);
+    timing.finish(&store, cpu, &job.limits, run0, meter);
 
     match result {
         Ok(Ok(wire)) => {
