@@ -94,10 +94,7 @@ pub fn handle(request: Request) -> Response {
         "" => segment(&request.path, 1).unwrap_or("default").to_string(),
         other => other.to_string(),
     };
-    let cell = Address {
-        namespace: ns,
-        key,
-    };
+    let cell = Address { namespace: ns, key };
     let body = String::from_utf8_lossy(&request.body).into_owned();
 
     let result = match request.header("x-op") {
