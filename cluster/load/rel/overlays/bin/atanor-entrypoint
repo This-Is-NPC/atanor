@@ -6,7 +6,7 @@ set -e
 bin=$(cd "$(dirname "$0")" && pwd -P)
 
 case "${1:-start}" in
-  login | logout | deploy | activate | rollback | status | versions | drain | token)
+  login | logout | deploy | activate | rollback | status | versions | drain | token | alarms)
     # `eval` puts the arguments after a `--`.
     exec "$bin/atanor" eval 'Atanor.CLI.main(tl(System.argv()))' -- "$@"
     ;;
