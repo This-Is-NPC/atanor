@@ -17,6 +17,16 @@ Each request runs one SQLite statement in a cell.
 The CPU range of the WASM worker depends on the node: about 2.4 ms on a node limited to 1 CPU, about 1.6 ms on a
 node limited to 2 CPUs.
 
+### WASM runtime overhead (no cell)
+
+Measured with `bench/wasm.exs` (`hello.wasm`, 32 concurrent HTTP clients, 5 s, `queue: 64`, `worker_queue: 64`) on 4
+logical processors (AMD Ryzen 5 5500, `threads: 4`):
+
+| CPU limit mode | Throughput | CPU per request (VM + clients) | Voluntary switches / req | Involuntary switches / req | Warm instantiation | CPU-bound (200M iters, median) |
+| --- | --- | --- | --- | --- | --- | --- |
+| `epoch` | 9,989 req/s | 377.8 us | 2.74 | 2.45 | 0.025 ms | 220.3 ms |
+| `fuel` | 9,909 req/s | 381.7 us | 2.77 | 2.49 | 0.025 ms | 292.2 ms |
+
 ## Cost of one awake cell
 
 These costs hold for cells that are all awake together, each written once every 10 s.

@@ -116,21 +116,6 @@ The cost of one cell is in [cell-cost.md](cell-cost.md).
 
 ## Open defects
 
-### WASM calls cost more CPU and context switches than a fixed pool
-
-**What happens.** The pool keeps one thread per call in flight (design §14.2), so under load more threads than cores
-compete for the permits. The extra threads cost CPU and voluntary context switches per request, and the hello guest
-over HTTP serves fewer requests per second than it would with `threads` pool threads. Calls above `worker_calls` busy
-wait in the queue instead of being refused, which adds a little queueing under a burst.
-
-**Workaround.** None is needed for correctness. For the most throughput keep `threads` at the core count and raise
-`worker_calls` and `max_calls` for bursts of one worker.
-
-**Evidence.** The WASM benchmark (`bench/wasm.exs`, listed in [how-to-build-and-test.md](how-to-build-and-test.md))
-prints the requests per second, the CPU per request and the voluntary switches of each run. Compare the CPU per request
-and the switches: throughput varies between runs on a shared host, and these two figures separate the builds in every
-run.
-
 ### The store breaker can open under severe CPU starvation
 
 **What happens.** Local overload that never reaches the store — pool waits, pool unavailability, pool supervisor exits
