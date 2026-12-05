@@ -26,7 +26,7 @@ pub enum Cpu {
     Fuel,
 }
 
-#[derive(NifMap, Clone)]
+#[derive(NifMap, Clone, PartialEq)]
 pub struct Settings {
     /// Guests that run at once; a waiting guest does not count.
     pub threads: usize,
@@ -65,6 +65,13 @@ pub struct Runtime {
     nested: Arc<Gate>,
 }
 
+impl Runtime {
+    /// The busy calls of one worker's prepared component.
+    pub fn worker_gate(&self) -> Arc<Gate> {
+        Gate::new(self.settings.worker_calls)
+    }
+}
+
 static RUNTIME: OnceLock<Runtime> = OnceLock::new();
 
 pub fn runtime() -> Option<&'static Runtime> {
@@ -72,26 +79,44 @@ pub fn runtime() -> Option<&'static Runtime> {
 }
 
 /// The calls that hold a store at once: running or queued ones, waiting ones and nested ones.
-fn instances(settings: &Settings) -> usize {
-    settings.max_calls + settings.max_waiting + settings.max_nested_calls
+fn instances(settings: &Settings) -> Option<usize> {
+    settings
+        .max_calls
+        .checked_add(settings.max_waiting)?
+        .checked_add(settings.max_nested_calls)
 }
 
 /// A call holds one store from its start to its end, waiting or not, so the pool has a slot
 /// for each call that may be in flight.
-fn pool(settings: &Settings) -> PoolingAllocationConfig {
-    let threads = instances(settings) as u32;
+fn pool(settings: &Settings) -> Result<PoolingAllocationConfig, String> {
+    let total = instances(settings).ok_or_else(|| "instance count overflow".to_string())?;
+    let threads = u32::try_from(total).map_err(|_| "instance count exceeds u32".to_string())?;
+    let core_instances = threads
+        .checked_mul(INSTANCES)
+        .ok_or_else(|| "core instance count overflow".to_string())?;
+    let memories = threads
+        .checked_mul(MEMORIES)
+        .ok_or_else(|| "memory count overflow".to_string())?;
+    let tables = threads
+        .checked_mul(TABLES)
+        .ok_or_else(|| "table count overflow".to_string())?;
+    let max_memory_size = usize::try_from(settings.max_memory_bytes.min(1 << 32))
+        .map_err(|_| "max_memory_bytes exceeds usize".to_string())?;
+    let table_elements = usize::try_from(settings.table_elements)
+        .map_err(|_| "table_elements exceeds usize".to_string())?;
+
     let mut pool = PoolingAllocationConfig::new();
     pool.total_component_instances(threads)
-        .total_core_instances(threads * INSTANCES)
-        .total_memories(threads * MEMORIES)
-        .total_tables(threads * TABLES)
+        .total_core_instances(core_instances)
+        .total_memories(memories)
+        .total_tables(tables)
         .total_stacks(threads)
         .max_core_instances_per_component(INSTANCES)
         .max_memories_per_component(MEMORIES)
         .max_tables_per_component(TABLES)
-        .max_memory_size(settings.max_memory_bytes.min(1 << 32) as usize)
-        .table_elements(settings.table_elements as usize);
-    pool
+        .max_memory_size(max_memory_size)
+        .table_elements(table_elements);
+    Ok(pool)
 }
 
 fn engine(cpu: Cpu, settings: &Settings) -> Result<Engine, String> {
@@ -103,13 +128,13 @@ fn engine(cpu: Cpu, settings: &Settings) -> Result<Engine, String> {
         .wasm_backtrace_max_frames(None)
         .cranelift_opt_level(OptLevel::Speed);
     if settings.pooling {
-        config.allocation_strategy(InstanceAllocationStrategy::Pooling(pool(settings)));
+        config.allocation_strategy(InstanceAllocationStrategy::Pooling(pool(settings)?));
     }
     Engine::new(&config).map_err(|e| {
         if settings.pooling {
+            let count = instances(settings).unwrap_or(usize::MAX);
             format!(
-                "{e}; the pooling allocator reserves address space for {} calls: lower max_calls, max_waiting and max_nested_calls, or set pooling: false",
-                instances(settings)
+                "{e}; the pooling allocator reserves address space for {count} calls: lower max_calls, max_waiting and max_nested_calls, or set pooling: false"
             )
         } else {
             e.to_string()
@@ -117,9 +142,7 @@ fn engine(cpu: Cpu, settings: &Settings) -> Result<Engine, String> {
     })
 }
 
-/// Starts the engine, the pool and the ticker once per VM. Configuring again
-/// with the same settings is a no-op.
-pub fn configure(settings: Settings) -> Result<(), String> {
+fn validate_settings(settings: &Settings) -> Result<Cpu, String> {
     let cpu = match settings.cpu.as_str() {
         "epoch" => Cpu::Epoch,
         "fuel" => Cpu::Fuel,
@@ -140,21 +163,46 @@ pub fn configure(settings: Settings) -> Result<(), String> {
             "threads, max_nested_calls, max_waiting, worker_calls, queue, worker_queue, tick_ms, max_memory_bytes and table_elements must be positive, and max_calls at least threads".into(),
         );
     }
+    Ok(cpu)
+}
+
+fn spawn_threads(
+    engine: Engine,
+    queue: &Arc<Queue>,
+    permits: &Arc<Semaphore>,
+    settings: &Settings,
+) -> Result<(), String> {
+    let tick = Duration::from_millis(settings.tick_ms);
+    std::thread::Builder::new()
+        .name("atanor-wasm-ticker".into())
+        .spawn(move || loop {
+            std::thread::sleep(tick);
+            engine.increment_epoch();
+        })
+        .map_err(|e| e.to_string())?;
+
+    let total_workers = settings
+        .max_calls
+        .checked_add(settings.max_waiting)
+        .ok_or_else(|| "worker thread count overflow".to_string())?;
+    for i in 0..total_workers {
+        let rt = current_thread()?;
+        let queue = queue.clone();
+        let permits = permits.clone();
+        std::thread::Builder::new()
+            .name(format!("atanor-wasm-{i}"))
+            .spawn(move || worker(rt, queue, permits))
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Starts the engine, the pool and the ticker once per VM. Configuring again
+/// with the same settings is a no-op.
+pub fn configure(settings: Settings) -> Result<(), String> {
+    let cpu = validate_settings(&settings)?;
     if let Some(running) = RUNTIME.get() {
-        let s = &running.settings;
-        let same = s.threads == settings.threads
-            && s.max_calls == settings.max_calls
-            && s.max_nested_calls == settings.max_nested_calls
-            && s.max_waiting == settings.max_waiting
-            && s.worker_calls == settings.worker_calls
-            && s.queue == settings.queue
-            && s.worker_queue == settings.worker_queue
-            && s.tick_ms == settings.tick_ms
-            && s.cpu == settings.cpu
-            && s.pooling == settings.pooling
-            && s.max_memory_bytes == settings.max_memory_bytes
-            && s.table_elements == settings.table_elements;
-        return if same {
+        return if running.settings == settings {
             Ok(())
         } else {
             Err("already configured differently".into())
@@ -163,38 +211,22 @@ pub fn configure(settings: Settings) -> Result<(), String> {
 
     let engine = engine(cpu, &settings)?;
     let waiting = Gate::new(settings.max_waiting);
-    let queue = Arc::new(Queue::new(settings.max_calls, waiting.clone()));
-    let tick = Duration::from_millis(settings.tick_ms);
+    let queue = Arc::new(Queue::new(settings.max_calls, waiting));
+    let permits = Arc::new(Semaphore::new(settings.threads));
 
     let runtime = Runtime {
         engine: engine.clone(),
         cpu,
         settings: settings.clone(),
         queue: queue.clone(),
-        permits: Arc::new(Semaphore::new(settings.threads)),
+        permits: permits.clone(),
         nested: Gate::new(settings.max_nested_calls),
     };
     if RUNTIME.set(runtime).is_err() {
         return Ok(());
     }
 
-    let ticking = engine.clone();
-    std::thread::Builder::new()
-        .name("atanor-wasm-ticker".into())
-        .spawn(move || loop {
-            std::thread::sleep(tick);
-            ticking.increment_epoch();
-        })
-        .map_err(|e| e.to_string())?;
-
-    for i in 0..settings.max_calls + settings.max_waiting {
-        let queue = queue.clone();
-        std::thread::Builder::new()
-            .name(format!("atanor-wasm-{i}"))
-            .spawn(move || worker(queue))
-            .map_err(|e| e.to_string())?;
-    }
-    Ok(())
+    spawn_threads(engine, &queue, &permits, &settings)
 }
 
 /// Whether a call may queue: the queue has room and its worker has not used its share. The share
@@ -255,13 +287,15 @@ impl Queue {
         let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if self.busy.load(SeqCst) < self.capacity {
-                for at in 0..jobs.len() {
+                let ready = jobs.iter().enumerate().find_map(|(at, job)| {
                     let parking = Parking {
                         waiting: self.waiting.clone(),
                         pool: self.clone(),
                     };
-                    if let Some(slot) = jobs[at].pre.calls.enter_parkable(parking) {
-                        let mut job = jobs.remove(at).expect("in range");
+                    job.pre.calls.enter_parkable(parking).map(|slot| (at, slot))
+                });
+                if let Some((at, slot)) = ready {
+                    if let Some(mut job) = jobs.remove(at) {
                         job.pre.queued.fetch_sub(1, SeqCst);
                         job.slot = Some(slot);
                         self.queued.fetch_sub(1, SeqCst);
@@ -295,26 +329,24 @@ impl Queue {
     }
 }
 
-fn worker(queue: Arc<Queue>) {
-    let rt = current_thread();
+fn worker(rt: tokio::runtime::Runtime, queue: Arc<Queue>, permits: Arc<Semaphore>) {
     loop {
         let job = queue.pop();
         stats::QUEUED.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-        serve(&rt, job);
+        serve(&rt, permits.clone(), job);
         queue.leave();
     }
 }
 
-fn current_thread() -> tokio::runtime::Runtime {
+fn current_thread() -> Result<tokio::runtime::Runtime, String> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .expect("tokio runtime")
+        .map_err(|e| e.to_string())
 }
 
 /// Runs one call to its end. The guest runs only while it holds one of the `threads` permits.
-fn serve(rt: &tokio::runtime::Runtime, job: Job) {
-    let permits = runtime().expect("configured").permits.clone();
+fn serve(rt: &tokio::runtime::Runtime, permits: Arc<Semaphore>, job: Job) {
     let (pid, tag) = (job.pid, job.tag);
     let parker = job.slot.as_ref().and_then(Slot::parker);
     if !survives(|| rt.block_on(Running::new(permits, parker, guest::run(job)))) {
@@ -348,9 +380,14 @@ pub fn submit(mut job: Job) -> Result<(), Refusal> {
             return Err(Refusal::NestedCalls);
         };
         job.slot = Some(slot);
+        let Ok(rt) = current_thread() else {
+            stats::bump(&stats::REJECTED);
+            return Err(Refusal::NestedCalls);
+        };
+        let permits = runtime.permits.clone();
         let spawned = std::thread::Builder::new()
             .name("atanor-wasm-nested".into())
-            .spawn(move || serve(&current_thread(), job));
+            .spawn(move || serve(&rt, permits, job));
         return spawned.map(|_| ()).map_err(|_| {
             stats::bump(&stats::REJECTED);
             Refusal::NestedCalls
@@ -367,11 +404,6 @@ pub fn submit(mut job: Job) -> Result<(), Refusal> {
         stats::bump(&stats::REJECTED);
         Err(Refusal::QueueFull)
     }
-}
-
-/// The busy calls of one worker's prepared component.
-pub fn worker_gate() -> Arc<Gate> {
-    Gate::new(runtime().expect("configured").settings.worker_calls)
 }
 
 /// The settings the unit tests share, so that the first test to configure decides for all.

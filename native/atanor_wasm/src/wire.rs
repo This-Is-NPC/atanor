@@ -36,7 +36,8 @@ impl Encoder for Wire {
                 bin.as_mut_slice().copy_from_slice(b);
                 Binary::from(bin).encode(env)
             }
-            Wire::Atom(a) => rustler::Atom::from_str(env, a).unwrap().encode(env),
+            Wire::Atom(a) => rustler::Atom::from_str(env, a)
+                .map_or_else(|_| a.encode(env), |atom| atom.encode(env)),
             Wire::List(items) => items
                 .iter()
                 .map(|i| i.encode(env))

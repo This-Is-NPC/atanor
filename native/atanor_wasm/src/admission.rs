@@ -187,22 +187,21 @@ impl<F: Future> Future for Running<F> {
         if let Some(parker) = &this.parker {
             parker.unpark();
         }
-        // The semaphore is private to the engine and never closed, so acquiring cannot fail.
-        let permit = match this.acquiring.as_mut() {
+        let permit: Option<OwnedSemaphorePermit> = match this.acquiring.as_mut() {
             Some(acquiring) => match acquiring.as_mut().poll(cx) {
-                Poll::Ready(permit) => {
+                Poll::Ready(res) => {
                     this.acquiring = None;
-                    permit.expect("the permits are never closed")
+                    res.ok()
                 }
                 Poll::Pending => return Poll::Pending,
             },
             None => match this.permits.clone().try_acquire_owned() {
-                Ok(permit) => permit,
-                Err(TryAcquireError::Closed) => unreachable!("the permits are never closed"),
+                Ok(permit) => Some(permit),
+                Err(TryAcquireError::Closed) => None,
                 Err(TryAcquireError::NoPermits) => {
                     let mut acquiring: Acquire = Box::pin(this.permits.clone().acquire_owned());
                     match acquiring.as_mut().poll(cx) {
-                        Poll::Ready(permit) => permit.expect("the permits are never closed"),
+                        Poll::Ready(res) => res.ok(),
                         Poll::Pending => {
                             this.acquiring = Some(acquiring);
                             return Poll::Pending;

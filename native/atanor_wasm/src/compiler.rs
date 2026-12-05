@@ -41,9 +41,8 @@ impl<T: Send + 'static> Pool<T> {
             std::thread::Builder::new()
                 .name(format!("atanor-compile-{i}"))
                 .spawn(move || loop {
-                    let item = match rx.lock().map(|rx| rx.recv()) {
-                        Ok(Ok(item)) => item,
-                        _ => return,
+                    let Ok(item) = rx.lock().unwrap_or_else(|e| e.into_inner()).recv() else {
+                        return;
                     };
                     // A panic must not shrink the pool.
                     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(item)));
