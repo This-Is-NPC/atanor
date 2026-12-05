@@ -16,7 +16,14 @@ cpu = String.to_atom(System.get_env("ATANOR_BENCH_CPU", "epoch"))
 
 # Limits high enough not to interfere with the CPU-bound case.
 pooling = System.get_env("ATANOR_BENCH_POOLING", "on") == "on"
-Application.put_env(:atanor, :wasm, cpu: cpu, cpu_ms: 600_000, fuel: 1_000_000_000_000, pooling: pooling)
+Application.put_env(:atanor, :wasm,
+  cpu: cpu,
+  cpu_ms: 600_000,
+  fuel: 1_000_000_000_000,
+  pooling: pooling,
+  queue: 64,
+  worker_queue: 64
+)
 
 defmodule Bench do
   import Atanor.Test.WasmCase

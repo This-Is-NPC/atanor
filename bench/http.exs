@@ -10,7 +10,11 @@
 Code.require_file("load.exs", __DIR__)
 
 # ATANOR_BENCH_POOLING=off maps WASM memory on demand instead of using the pooling allocator.
-if System.get_env("ATANOR_BENCH_POOLING", "on") == "off", do: Application.put_env(:atanor, :wasm, pooling: false)
+Application.put_env(:atanor, :wasm,
+  pooling: System.get_env("ATANOR_BENCH_POOLING", "on") != "off",
+  queue: 64,
+  worker_queue: 64
+)
 
 defmodule Bench do
   alias Atanor.Bench.Load
