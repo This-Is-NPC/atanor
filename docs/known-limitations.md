@@ -12,8 +12,8 @@ The cost of one cell is in [cell-cost.md](cell-cost.md).
 
 ## Limits of the design
 
-- **WASM workers cannot serve TCP yet, and push change-feed subscriptions (`subscribe/3`) are native-only**
-  ([design §14.8](design.md#148-alarms-sockets-and-what-is-left-out), [design §16](design.md#16-the-change-feed-for-workers)). WASM workers poll the change feed through `atanor:cell/feed@0.2.0` (`changes` and `feed-position`) with `bindings.feed: true`.
+- **Ranch TCP protocols and push change-feed subscriptions (`subscribe/3`) are native-only**
+  ([design §14.8](design.md#148-alarms-sockets-and-what-is-left-out), [design §16](design.md#16-the-change-feed-for-workers)). WASM workers poll the change feed through `atanor:cell/feed@0.2.0` (`changes` and `feed-position`) with `bindings.feed: true`, and can serve stateless ThousandIsland TCP listeners via `atanor:worker/tcp-handler@0.2.0` when opted in (`wasm: [tcp: true]`).
 - **Discovery trusts the bucket.** Whoever can write `<prefix>/nodes/` decides whom the nodes dial, so write access
   to the bucket must be as trusted as the cluster ([discovery](configuration.md#discovery)).
 - **The cluster lab runs on one machine.** The lab is three nodes and one SeaweedFS process in VMs on one host, with

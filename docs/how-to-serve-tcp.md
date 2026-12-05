@@ -1,6 +1,6 @@
 # How to serve a TCP protocol from a worker
 
-**The question:** How do I let a native worker speak a line-based protocol
+**The question:** How do I let a native worker (or an opt-in WASM worker) speak a line-based protocol
 (SMTP, IMAP, your own) over raw TCP or TLS, bind a connection to a cell, and
 serve it with a protocol library such as gen_smtp?
 
@@ -295,6 +295,49 @@ with `{:listener_failed, name, {:missing_dependency, :ranch}}`.
    `tls.handshake_timeout_ms`; gen_smtp's own STARTTLS uses its fixed 5 s
    timeout.
 
+## Serve TCP from a WASM worker (opt-in)
+
+WASM workers can serve ThousandIsland TCP listeners through the stateless
+`atanor:worker/tcp-handler@0.2.0` interface (`on-connect`, `on-chunk`,
+`on-close`). Ranch listeners (`protocol: :ranch`) remain native-only.
+
+Because raw TCP handling exposes custom framing and per-chunk CPU work to
+guests, WASM TCP requires explicit opt-in at **both** levels:
+
+1. **Node opt-in:** set `wasm: [tcp: true]` (or `ATANOR_WASM_TCP=true` for the
+   daemon; default `false`) and restrict which workers may claim the listener
+   with `listeners: [workers: [...]]`:
+
+   ```elixir
+   {Atanor,
+    name: MyApp.Atanor,
+    wasm: [tcp: true, max_tcp_state_bytes: 65_536],
+    listeners: %{"echo" => [port: 2525, workers: ["echo-wasm"]]}}
+   ```
+
+2. **Worker manifest route and WIT export:** declare a ThousandIsland TCP route
+   in `atanor.json` (`{"tcp": {"listener": "echo"}}`) and export
+   `atanor:worker/tcp-handler@0.2.0` from the component.
+
+### Stateless callback model and trade-offs
+
+- **No Wasmtime store while idle.** ThousandIsland holds the TCP socket and an
+  opaque byte buffer (`state: list<u8>`, capped at `wasm.max_tcp_state_bytes`,
+  default 64 KiB) plus a generated `connection-id`. Each `on-connect`,
+  `on-chunk`, and `on-close` callback runs in a fresh Wasmtime instance under
+  the worker's limits and drops its store immediately when the callback returns.
+  This keeps `PoolingAllocationConfig` slots strictly bounded regardless of how
+  many idle TCP sockets are open.
+- **Per-chunk instantiation cost.** Because every incoming chunk instantiates
+  the component, chatty byte-at-a-time protocols spend more CPU than a native
+  Elixir worker. Keep `tcp.max_chunk_bytes` and `tcp.idle_timeout_ms` sized for
+  your protocol and store larger or durable session state in cells keyed by
+  `connection-id` via `atanor:cell/sql@0.2.0`.
+- **Security isolation.** Never enable `wasm: [tcp: true]` on multi-tenant
+  nodes without listing allowed worker names in each listener's `workers:`
+  option. Guests can return `directive.starttls(state)` on `tls_mode: :starttls`
+  listeners; TLS termination and certificate material stay in the host.
+
 ## Limits and behavior
 
 | Operator option | Default | Effect |
@@ -314,8 +357,9 @@ with `{:listener_failed, name, {:missing_dependency, :ranch}}`.
 - Undeploying the worker closes its listener and ends its connections.
 - A callback that raises or returns another shape closes the connection and
   is logged; the peer sees nothing of the error.
-- WASM workers cannot serve TCP. The open limits are listed in
-  [known-limitations.md](known-limitations.md).
+- WASM TCP listeners are off by default (`wasm: [tcp: false]`) and support
+  ThousandIsland only; Ranch listeners are native-only. The open limits are
+  listed in [known-limitations.md](known-limitations.md).
 
 ## Troubleshooting
 
@@ -337,6 +381,14 @@ with `{:listener_failed, name, {:missing_dependency, :ranch}}`.
 - **`{:missing_callback, Echo.Worker, {:handle_tcp, 3}}`** A `tcp` route needs
   `handle_tcp/3`; a `"protocol": "ranch"` route instead needs
   `ranch_protocol/1`.
+- **`:wasm_tcp_disabled`** A WASM manifest claimed a TCP listener on a node
+  with `wasm: [tcp: false]` (the default). Enable `wasm: [tcp: true]` (or
+  `ATANOR_WASM_TCP=true`) only if you intend to serve WASM TCP workers.
+- **`{:missing_export, "atanor:worker/tcp-handler@0.2.0"}`** A WASM manifest
+  claimed a TCP listener with `wasm: [tcp: true]`, but the component does not
+  export `atanor:worker/tcp-handler@0.2.0`.
+- **`{:unsupported_for_wasm, :ranch}`** A WASM manifest claimed a
+  `"protocol": "ranch"` route; Ranch listeners are native-only.
 - **The connection closes after a command that names a cell.** The routing
   key named a namespace the manifest does not grant, or an invalid key; the
   node log says so.
