@@ -144,6 +144,12 @@ defmodule Atanor.Daemon do
      "The whole time a client may take to send the headers of a request, HTTP/1 (`http: [header_timeout_ms:]`). Default 10000."},
     {"ATANOR_HTTP_BODY_TIMEOUT_MS", :integer,
      "The whole time a client may take to send the body of a request, HTTP/1 (`http: [body_timeout_ms:]`). Default 30000."},
+    {"ATANOR_HTTP_STREAM_MAX_BYTES", :bytes,
+     "The most bytes a single streaming HTTP response may write (`http: [stream_max_bytes:]`). Default 64 MiB."},
+    {"ATANOR_HTTP_STREAM_TIMEOUT_MS", :integer,
+     "The longest total duration of a streaming HTTP response (`http: [stream_timeout_ms:]`). Default 300000."},
+    {"ATANOR_HTTP_STREAM_IDLE_TIMEOUT_MS", :integer,
+     "The longest wait between consecutive chunks of a streaming HTTP response (`http: [stream_idle_timeout_ms:]`). Default 30000."},
     {"ATANOR_WEBSOCKET_COMPRESS", :boolean,
      "Whether WebSockets may negotiate permessage-deflate (`websocket: [compress:]`). Default false: a small compressed frame can inflate far past `max_frame_bytes`."},
     {"ATANOR_WEBSOCKET_ALLOWED_ORIGINS", :origins,
@@ -716,7 +722,10 @@ defmodule Atanor.Daemon do
       queue_wait_ms: v["ATANOR_HTTP_QUEUE_WAIT_MS"],
       max_connections: v["ATANOR_HTTP_MAX_CONNECTIONS"],
       header_timeout_ms: v["ATANOR_HTTP_HEADER_TIMEOUT_MS"],
-      body_timeout_ms: v["ATANOR_HTTP_BODY_TIMEOUT_MS"]
+      body_timeout_ms: v["ATANOR_HTTP_BODY_TIMEOUT_MS"],
+      stream_max_bytes: v["ATANOR_HTTP_STREAM_MAX_BYTES"],
+      stream_timeout_ms: v["ATANOR_HTTP_STREAM_TIMEOUT_MS"],
+      stream_idle_timeout_ms: v["ATANOR_HTTP_STREAM_IDLE_TIMEOUT_MS"]
     )
   end
 

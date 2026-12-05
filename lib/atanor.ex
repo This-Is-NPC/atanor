@@ -295,7 +295,10 @@ defmodule Atanor do
       before it closes the connection); `:header_timeout_ms` (10 000) and
       `:body_timeout_ms` (30 000), the whole time an HTTP/1 request may take to
       send its headers and its body, after which it is closed (a body: 408)
-      whatever it sent; `:max_path_segments` (64) and
+      whatever it sent; `:stream_max_bytes` (67 108 864, 64 MiB), the most bytes
+      a streaming response may write; `:stream_timeout_ms` (300 000) and
+      `:stream_idle_timeout_ms` (30 000), the total duration and inter-chunk idle
+      limits of a streaming response; `:max_path_segments` (64) and
       `:max_host_labels` (16), beyond which a request is 400; and `:http_2`
       (true; false serves HTTP/1.1 only).
     * `:overview` - `:timeout_ms` (5000) of the admin and dashboard calls to

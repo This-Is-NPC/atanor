@@ -129,6 +129,9 @@ defmodule Atanor.Config.Defaults do
     read_timeout_ms: 10_000,
     header_timeout_ms: 10_000,
     body_timeout_ms: 30_000,
+    stream_max_bytes: 67_108_864,
+    stream_timeout_ms: 300_000,
+    stream_idle_timeout_ms: 30_000,
     max_path_segments: 64,
     max_host_labels: 16,
     http_2: true
