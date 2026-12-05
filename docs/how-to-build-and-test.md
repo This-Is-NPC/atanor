@@ -63,7 +63,12 @@ atanor.dev`. [examples/echo-tcp](../examples/echo-tcp) serves a line protocol:
 mise run test            # default suite, no external services
 mise run build:cli         # the atanor command, into _build/cli/atanor (cli.md)
 mise run test:cluster    # properties and tests on peer nodes (about 2 minutes; needs epmd)
-mise run check:fast      # warnings as errors and formatting, what pre-push runs
+mise run check:fast      # warnings as errors, formatting and README markers (offline, what pre-push runs)
+mise run check:static    # full static gate without tests (compile, format, clippy, deny, audit, elixir, links, readme, workflows)
+mise run check:clippy    # cargo clippy --all-targets -- -D warnings on native/atanor_wasm
+mise run check:deny      # cargo-deny advisories, licenses, bans and sources on native/atanor_wasm
+mise run check:audit     # Mix dependency vulnerability and Hex retirement audits (mix deps.audit, mix hex.audit)
+mise run check:elixir    # Credo --strict, Dialyzer and compile-connected xref cycle check
 mise run check:no-phoenix  # compile and run examples/hello-native, which has no Phoenix
 mise run docs:dashboard-screenshots  # regenerate docs/img (needs Playwright)
 mise run test:native     # Rust unit tests of the WASM library
@@ -130,7 +135,7 @@ The jobs of the workflow, each a mise task:
 
 | Job | Runs |
 | --- | --- |
-| `static` | `check:compile` (test and dev with warnings as errors), `check:format`, `check:links`, `check:workflows` |
+| `static` | `check:compile` (test and dev with warnings as errors), `check:format`, `check:clippy`, `check:deny`, `check:audit`, `check:elixir` (Credo `--strict`, Dialyzer with PLTs cached under `_build/plts`, 0 compile-connected `xref` cycles), `check:links`, `check:readme`, `check:workflows` |
 | `plan` | `scripts/ci-coverage-matrix`: lists the parts below from the two partition counts |
 | `part` (one job each) | `mise run test:coverage --no-report ...`: `native` (Rust unit tests), `seaweedfs` (against a disposable SeaweedFS in Docker; the runner has Docker), `unit-1` to `unit-U` (the quick suite) and `cluster-1` to `cluster-C` (the tests on peer nodes). Each part uploads its coverage as an artifact and fails only when a test fails |
 | `coverage` | downloads the artifacts and runs `mise run test:coverage --report-only`: merges them and fails below 90% line coverage of `lib/` or the Rust crate |
@@ -152,7 +157,7 @@ tune a run; each has a default:
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `ATANOR_CI_TIMEOUT_STATIC`, `_PART`, `_COVERAGE` | 20, 30, 15 | Timeout of each `static` job, each `part` job and the `coverage` job, in minutes. |
+| `ATANOR_CI_TIMEOUT_STATIC`, `_PART`, `_COVERAGE` | 30, 30, 15 | Timeout of each `static` job, each `part` job and the `coverage` job, in minutes. |
 | `ATANOR_CI_UNIT_PARTS` | `3` | Number of unit parts (ExUnit partitions). |
 | `ATANOR_CI_CLUSTER_PARTS` | `6` | Number of cluster parts. The cluster suite is the longest: raise this first when a run is slow. |
 | `ATANOR_TEST_MAX_CASES` | empty (ExUnit's default, twice the cores) | Test modules run at once; the same variable works locally. |
@@ -191,9 +196,16 @@ containers.
 `mise run check` runs, in order: `mix compile --warnings-as-errors` in the
 test and dev environments (forced, so old warnings show), `mix format
 --check-formatted` and `cargo fmt --check` for each Rust crate
-(`mise run check:format`), the link and anchor check of the tracked Markdown
-files (`mise run check:links`), and the quick suite (`mise run test`). It
-stops at the first failure. Two optional stages are off by default:
+(`mise run check:format`), `cargo clippy --all-targets -- -D warnings` on
+`native/atanor_wasm` (`mise run check:clippy`), `cargo-deny` (`mise run
+check:deny`), `mix deps.audit` and `mix hex.audit` (`mise run check:audit`),
+Credo `--strict`, Dialyzer and compile-connected `xref` cycle checks (`mise run
+check:elixir`), the link and anchor check of the tracked Markdown files
+(`mise run check:links`), the README marker check (`mise run check:readme`),
+GitHub Actions workflow linting (`mise run check:workflows`), and the quick
+suite (`mise run test`). It stops at the first failure. `mise run check:static`
+runs the same sequence with `ATANOR_CHECK_TESTS=0` (skipping the test suite).
+Two optional stages are off by default:
 
 - `ATANOR_CHECK_CLUSTER=1` adds `mise run test:cluster`.
 - `ATANOR_CHECK_COVERAGE=1` adds `mise run test:coverage` (about 30 minutes).
