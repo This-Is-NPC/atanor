@@ -496,13 +496,60 @@ defmodule Atanor.Env do
   `{:error, :timeout}` after the instance's `:calls` `:fetch_timeout_ms`, or
   after `:timeout_ms` of `opts` when that is shorter. A body over `:calls`
   `:fetch_max_bytes` ends it with `{:error, :response_too_large}`.
+
+  Pass `stream: true` (or call `fetch_stream/3`) to receive a streaming
+  `Atanor.Response` (`body: {:stream, %Atanor.Egress.Stream{}}`) without
+  buffering the body.
   """
-  @spec fetch(t, Request.t(), timeout_ms: pos_integer) :: {:ok, Response.t()} | not_granted | {:error, term}
+  @spec fetch(t, Request.t(), keyword) :: {:ok, Response.t()} | not_granted | {:error, term}
   def fetch(%__MODULE__{} = env, %Request{} = request, opts \\ []) do
+    if Keyword.get(opts, :stream, false) do
+      fetch_stream(env, request, Keyword.delete(opts, :stream))
+    else
+      calls = Registry.config(env.instance).calls
+      limits = fetch_limits(calls, opts)
+      hop(env, request, calls.max_redirects, limits)
+    end
+  end
+
+  @doc """
+  Streaming outbound HTTP fetch. Enforces the same `http.allow` grants,
+  DNS-pinning SSRF checks, per-hop redirect validation, cross-origin credential
+  stripping, `:fetch_max_bytes` cumulative cap, and `:fetch_timeout_ms`
+  deadline as `fetch/3`.
+
+  Returns `{:ok, %Atanor.Response{body: {:stream, %Atanor.Egress.Stream{}}}}`,
+  which can be returned directly from `handle_request/2`, enumerated, or pulled
+  chunk by chunk with `Atanor.Egress.next_chunk/1`.
+  """
+  @spec fetch_stream(t, Request.t(), keyword) :: {:ok, Response.t()} | not_granted | {:error, term}
+  def fetch_stream(%__MODULE__{} = env, %Request{} = request, opts \\ []) when is_list(opts) do
     calls = Registry.config(env.instance).calls
-    timeout = min(Keyword.get(opts, :timeout_ms, calls.fetch_timeout_ms), calls.fetch_timeout_ms)
-    limits = %{deadline: System.monotonic_time(:millisecond) + timeout, max_bytes: calls.fetch_max_bytes}
-    hop(env, request, calls.max_redirects, limits)
+    limits = fetch_limits(calls, opts)
+
+    with {:ok, stream} <- hop_stream(env, request, calls.max_redirects, limits) do
+      {:ok, Response.stream(stream.status, stream.headers, stream)}
+    end
+  end
+
+  @doc """
+  Streaming outbound HTTP fetch that delivers each body chunk to `fun`.
+
+  `fun` receives each non-empty binary chunk and returns `:cont`, `:ok`, or
+  `:halt` (to stop early and close the connection). Returns
+  `{:ok, %{status: status, headers: headers}}` or `{:error, reason}` (including
+  `:response_too_large` and `:timeout` if a limit trips mid-stream), always
+  closing the underlying Mint connection.
+  """
+  @spec fetch_stream(t, Request.t(), keyword, (binary -> :cont | :ok | :halt)) ::
+          {:ok, Egress.stream_meta()} | not_granted | {:error, term}
+  def fetch_stream(%__MODULE__{} = env, %Request{} = request, opts, fun) when is_list(opts) and is_function(fun, 1) do
+    calls = Registry.config(env.instance).calls
+    limits = fetch_limits(calls, opts)
+
+    with {:ok, stream} <- hop_stream(env, request, calls.max_redirects, limits) do
+      Egress.consume_stream(stream, fun)
+    end
   end
 
   @doc """
@@ -587,6 +634,11 @@ defmodule Atanor.Env do
   defp writable(%__MODULE__{consistency: :strong}), do: :ok
   defp writable(%__MODULE__{}), do: {:error, :read_only}
 
+  defp fetch_limits(calls, opts) do
+    timeout = min(Keyword.get(opts, :timeout_ms, calls.fetch_timeout_ms), calls.fetch_timeout_ms)
+    %{deadline: System.monotonic_time(:millisecond) + timeout, max_bytes: calls.fetch_max_bytes}
+  end
+
   defp hop(_env, _request, -1, _limits), do: {:error, :too_many_redirects}
 
   defp hop(env, %Request{host: host} = request, redirects, limits) do
@@ -596,6 +648,18 @@ defmodule Atanor.Env do
          {:ok, ip} <- Egress.resolve(host, Registry.config(env.instance).private_hosts, Egress.remaining(limits)),
          {:ok, response} <- Egress.send_request(request, ip, limits) do
       follow_redirect(env, request, response, redirects, limits)
+    end
+  end
+
+  defp hop_stream(_env, _request, -1, _limits), do: {:error, :too_many_redirects}
+
+  defp hop_stream(env, %Request{host: host} = request, redirects, limits) do
+    host = String.downcase(host)
+
+    with :ok <- check_egress_request(env, request, host),
+         {:ok, ip} <- Egress.resolve(host, Registry.config(env.instance).private_hosts, Egress.remaining(limits)),
+         {:ok, stream} <- Egress.open_stream(request, ip, limits) do
+      follow_stream_redirect(env, request, stream, redirects, limits)
     end
   end
 
@@ -611,6 +675,23 @@ defmodule Atanor.Env do
       nil -> {:ok, response}
       {:ok, next} -> hop(env, next, redirects - 1, limits)
       {:error, _} = error -> error
+    end
+  end
+
+  defp follow_stream_redirect(env, request, stream, redirects, limits) do
+    head = %Response{status: stream.status, headers: stream.headers}
+
+    case Egress.redirect(head, request) do
+      nil ->
+        {:ok, stream}
+
+      {:ok, next} ->
+        Egress.close_stream(stream)
+        hop_stream(env, next, redirects - 1, limits)
+
+      {:error, _} = error ->
+        Egress.close_stream(stream)
+        error
     end
   end
 end

@@ -13,6 +13,7 @@ defmodule Atanor.Egress do
   it drops credentials when the origin changes.
   """
 
+  alias Atanor.Egress.Stream, as: EgressStream
   alias Atanor.{Request, Response}
 
   import Bitwise
@@ -144,6 +145,9 @@ defmodule Atanor.Egress do
   def remaining(%{deadline: deadline}) when is_integer(deadline),
     do: max(deadline - System.monotonic_time(:millisecond), 0)
 
+  @type limits :: %{deadline: integer, max_bytes: pos_integer}
+  @type stream_meta :: %{status: 100..599, headers: [{String.t(), String.t()}]}
+
   @doc """
   Sends `request` to `address` (an IP address, or a host name) and reads the
   answer, which is never followed. The name of the request goes in the Host
@@ -152,73 +156,242 @@ defmodule Atanor.Egress do
   and `limits.max_bytes` hold: `{:error, :timeout}` or `{:error,
   :response_too_large}` end it.
   """
-  @spec send_request(Request.t(), :inet.ip_address() | String.t(), %{deadline: integer, max_bytes: pos_integer}) ::
+  @spec send_request(Request.t(), :inet.ip_address() | String.t(), limits) ::
           {:ok, Response.t()} | {:error, term}
   def send_request(%Request{} = r, ip, limits) do
-    default? = Map.get(@default_ports, r.scheme) == r.port
-    host_header = if default?, do: r.host, else: "#{r.host}:#{r.port}"
-    headers = [{"host", host_header} | Enum.reject(r.headers, fn {name, _} -> String.downcase(name) == "host" end)]
-    target = if r.query == "", do: r.path, else: r.path <> "?" <> r.query
-    options = [hostname: r.host, mode: :passive, protocols: [:http1], transport_opts: [timeout: remaining(limits)]]
-
-    case Mint.HTTP.connect(String.to_existing_atom(r.scheme), ip, r.port, options) do
-      {:ok, conn} ->
-        try do
-          exchange(conn, r.method, target, headers, if(r.body == "", do: nil, else: r.body), limits)
-        after
-          Mint.HTTP.close(conn)
-        end
-
-      {:error, exception} ->
-        {:error, {:fetch_failed, Exception.message(exception)}}
+    with {:ok, stream} <- open_stream(r, ip, limits) do
+      collect_stream(stream, [])
     end
   end
 
-  defp exchange(conn, method, target, headers, body, limits) do
-    case Mint.HTTP.request(conn, method, target, headers, body) do
-      {:ok, conn, ref} -> read(conn, ref, %{status: 0, headers: [], body: []}, 0, limits)
-      {:error, _conn, exception} -> {:error, {:fetch_failed, Exception.message(exception)}}
+  @doc """
+  Sends `request` to `address` (an IP address, or a host name) and streams its
+  response body chunks to `fun`, which returns `:cont`, `:ok`, or `:halt`.
+  Redirects are not followed. Enforces `limits.deadline` and cumulative
+  `limits.max_bytes`, and always closes the underlying Mint connection.
+  """
+  @spec fetch_stream(Request.t(), :inet.ip_address() | String.t(), limits, (binary -> :cont | :ok | :halt)) ::
+          {:ok, stream_meta} | {:error, term}
+  def fetch_stream(%Request{} = r, ip, limits, fun) when is_function(fun, 1) do
+    with {:ok, stream} <- open_stream(r, ip, limits) do
+      consume_stream(stream, fun)
     end
   end
 
-  # Reads the response until it ends, the body passes the cap or the deadline.
-  defp read(conn, ref, response, size, limits) do
+  @doc """
+  Opens a streaming HTTP request to `address` (an IP address, or a host name)
+  and reads only until the final response status and headers arrive. The caller
+  pulls chunks with `next_chunk/1` (or enumerates the stream) and closes it
+  with `close_stream/1`.
+  """
+  @spec open_stream(Request.t(), :inet.ip_address() | String.t(), limits) ::
+          {:ok, EgressStream.t()} | {:error, term}
+  def open_stream(%Request{} = r, ip, limits) do
     case remaining(limits) do
       0 ->
         {:error, :timeout}
 
       wait ->
-        case Mint.HTTP.recv(conn, 0, wait) do
-          {:ok, conn, parts} -> parts(parts, conn, ref, response, size, limits)
-          {:error, _conn, %Mint.TransportError{reason: :timeout}, _} -> {:error, :timeout}
-          {:error, _conn, exception, _} -> {:error, {:fetch_failed, Exception.message(exception)}}
-        end
+        connect_and_send(r, ip, limits, wait)
     end
   end
 
-  defp parts([], conn, ref, response, size, limits), do: read(conn, ref, response, size, limits)
+  @doc """
+  Reads the next non-empty chunk from an open `Atanor.Egress.Stream`, enforcing
+  `limits.deadline` and cumulative `limits.max_bytes`. Closes the Mint
+  connection automatically on `:done` or `{:error, reason}`.
+  """
+  @spec next_chunk(EgressStream.t()) ::
+          {:chunk, binary, EgressStream.t()} | {:done, EgressStream.t()} | {:error, term}
+  def next_chunk(%EgressStream{done: true} = stream), do: {:done, stream}
+  def next_chunk(%EgressStream{buffer: [_ | _] = parts} = stream), do: consume_body(parts, stream)
 
-  defp parts([part | rest], conn, ref, response, size, limits) do
-    case part do
-      {:status, ^ref, status} ->
-        parts(rest, conn, ref, %{response | status: status}, size, limits)
+  def next_chunk(%EgressStream{conn: conn, limits: limits} = stream) do
+    case remaining(limits) do
+      0 ->
+        close_stream(stream)
+        {:error, :timeout}
 
-      {:headers, ^ref, headers} ->
-        parts(rest, conn, ref, %{response | headers: response.headers ++ headers}, size, limits)
-
-      {:data, ^ref, data} when size + byte_size(data) > limits.max_bytes ->
-        {:error, :response_too_large}
-
-      {:data, ^ref, data} ->
-        parts(rest, conn, ref, %{response | body: [response.body, data]}, size + byte_size(data), limits)
-
-      {:done, ^ref} ->
-        {:ok, %Response{status: response.status, headers: response.headers, body: IO.iodata_to_binary(response.body)}}
-
-      {:error, ^ref, exception} ->
-        {:error, {:fetch_failed, Exception.message(exception)}}
+      wait ->
+        recv_body(conn, wait, stream)
     end
   end
+
+  @doc "Consumes an open `Atanor.Egress.Stream` through `fun`, closing the connection when done, halted, or on error."
+  @spec consume_stream(EgressStream.t(), (binary -> :cont | :ok | :halt)) :: {:ok, stream_meta} | {:error, term}
+  def consume_stream(%EgressStream{} = stream, fun) when is_function(fun, 1) do
+    case next_chunk(stream) do
+      {:chunk, data, next_stream} ->
+        run_chunk_callback(next_stream, data, fun)
+
+      {:done, _closed} ->
+        {:ok, %{status: stream.status, headers: stream.headers}}
+
+      {:error, _} = error ->
+        error
+    end
+  end
+
+  @doc "Closes the Mint connection behind an `Atanor.Egress.Stream`. Safe to call more than once."
+  @spec close_stream(EgressStream.t()) :: :ok
+  def close_stream(%EgressStream{conn: nil}), do: :ok
+
+  def close_stream(%EgressStream{conn: conn}) do
+    {:ok, _} = Mint.HTTP.close(conn)
+    :ok
+  end
+
+  defp connect_and_send(%Request{} = r, ip, limits, wait) do
+    default? = Map.get(@default_ports, r.scheme) == r.port
+    host_header = if default?, do: r.host, else: "#{r.host}:#{r.port}"
+    headers = [{"host", host_header} | Enum.reject(r.headers, fn {name, _} -> String.downcase(name) == "host" end)]
+    target = if r.query == "", do: r.path, else: r.path <> "?" <> r.query
+    options = [hostname: r.host, mode: :passive, protocols: [:http1], transport_opts: [timeout: wait]]
+
+    case Mint.HTTP.connect(String.to_existing_atom(r.scheme), ip, r.port, options) do
+      {:ok, conn} ->
+        send_head(conn, r.method, target, headers, if(r.body == "", do: nil, else: r.body), limits)
+
+      {:error, exception} ->
+        mint_error(exception)
+    end
+  end
+
+  defp send_head(conn, method, target, headers, body, limits) do
+    case Mint.HTTP.request(conn, method, target, headers, body) do
+      {:ok, conn, ref} ->
+        read_head(conn, ref, nil, [], limits)
+
+      {:error, conn, exception} ->
+        {:ok, _} = Mint.HTTP.close(conn)
+        mint_error(exception)
+    end
+  end
+
+  defp read_head(conn, ref, status, headers, limits) do
+    case remaining(limits) do
+      0 ->
+        {:ok, _} = Mint.HTTP.close(conn)
+        {:error, :timeout}
+
+      wait ->
+        recv_head(conn, ref, status, headers, limits, wait)
+    end
+  end
+
+  defp recv_head(conn, ref, status, headers, limits, wait) do
+    case Mint.HTTP.recv(conn, 0, wait) do
+      {:ok, conn, parts} ->
+        consume_head(parts, conn, ref, status, headers, limits)
+
+      {:error, conn, exception, _} ->
+        {:ok, _} = Mint.HTTP.close(conn)
+        mint_error(exception)
+    end
+  end
+
+  defp consume_head([], conn, ref, status, headers, limits),
+    do: read_head(conn, ref, status, headers, limits)
+
+  defp consume_head([{:status, ref, code} | rest], conn, ref, _status, headers, limits),
+    do: consume_head(rest, conn, ref, code, headers, limits)
+
+  defp consume_head([{:headers, ref, _} | rest], conn, ref, status, _headers, limits) when status in 100..199,
+    do: consume_head(rest, conn, ref, nil, [], limits)
+
+  defp consume_head([{:headers, ref, more} | rest], conn, ref, status, headers, limits) when is_integer(status) do
+    {:ok,
+     %EgressStream{
+       status: status,
+       headers: headers ++ more,
+       conn: conn,
+       ref: ref,
+       limits: limits,
+       buffer: rest
+     }}
+  end
+
+  defp consume_head([{:error, ref, exception} | _], conn, ref, _status, _headers, _limits) do
+    {:ok, _} = Mint.HTTP.close(conn)
+    mint_error(exception)
+  end
+
+  defp consume_head([{:done, ref} | _], conn, ref, _status, _headers, _limits) do
+    {:ok, _} = Mint.HTTP.close(conn)
+    {:error, {:fetch_failed, "unexpected end of response"}}
+  end
+
+  defp recv_body(conn, wait, stream) do
+    case Mint.HTTP.recv(conn, 0, wait) do
+      {:ok, conn, parts} ->
+        consume_body(parts, %{stream | conn: conn})
+
+      {:error, conn, exception, _} ->
+        {:ok, _} = Mint.HTTP.close(conn)
+        mint_error(exception)
+    end
+  end
+
+  defp consume_body([], stream), do: next_chunk(%{stream | buffer: []})
+
+  defp consume_body([{:data, ref, <<>>} | rest], %EgressStream{ref: ref} = stream),
+    do: consume_body(rest, %{stream | buffer: rest})
+
+  defp consume_body([{:data, ref, data} | _], %EgressStream{ref: ref, bytes: bytes, limits: %{max_bytes: max}} = stream)
+       when bytes + byte_size(data) > max do
+    close_stream(stream)
+    {:error, :response_too_large}
+  end
+
+  defp consume_body([{:data, ref, data} | rest], %EgressStream{ref: ref, bytes: bytes} = stream),
+    do: {:chunk, data, %{stream | buffer: rest, bytes: bytes + byte_size(data)}}
+
+  defp consume_body([{:headers, ref, _trailers} | rest], %EgressStream{ref: ref} = stream),
+    do: consume_body(rest, %{stream | buffer: rest})
+
+  defp consume_body([{:done, ref} | _], %EgressStream{ref: ref} = stream) do
+    close_stream(stream)
+    {:done, %{stream | conn: nil, buffer: [], done: true}}
+  end
+
+  defp consume_body([{:error, ref, exception} | _], %EgressStream{ref: ref} = stream) do
+    close_stream(stream)
+    mint_error(exception)
+  end
+
+  defp collect_stream(stream, acc) do
+    case next_chunk(stream) do
+      {:chunk, data, next_stream} ->
+        collect_stream(next_stream, [acc, data])
+
+      {:done, _closed} ->
+        {:ok, %Response{status: stream.status, headers: stream.headers, body: IO.iodata_to_binary(acc)}}
+
+      {:error, _} = error ->
+        error
+    end
+  end
+
+  defp run_chunk_callback(next_stream, data, fun) do
+    result =
+      try do
+        fun.(data)
+      catch
+        kind, reason ->
+          close_stream(next_stream)
+          :erlang.raise(kind, reason, __STACKTRACE__)
+      end
+
+    if result == :halt do
+      close_stream(next_stream)
+      {:ok, %{status: next_stream.status, headers: next_stream.headers}}
+    else
+      consume_stream(next_stream, fun)
+    end
+  end
+
+  defp mint_error(%Mint.TransportError{reason: :timeout}), do: {:error, :timeout}
+  defp mint_error(exception), do: {:error, {:fetch_failed, Exception.message(exception)}}
 
   defp origin(%Request{scheme: scheme, host: host, port: port}), do: {scheme, String.downcase(host), port}
 
