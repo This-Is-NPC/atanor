@@ -71,6 +71,30 @@ none ([how-to-write-a-wasm-worker.md](how-to-write-a-wasm-worker.md)).
    returns `{plug_module, opts}`, and the plug finds the env in
    `conn.private[:atanor]`.
 
+   To stream chunked responses or Server-Sent Events (SSE) from
+   `handle_request/2`, return `Atanor.Response.stream(status, headers, source)`
+   where `source` is an `Enumerable` (such as `Stream.resource/3`) yielding
+   iodata chunks:
+
+   ```elixir
+   stream =
+     Stream.resource(
+       fn -> 1 end,
+       fn
+         n when n > 3 -> {:halt, n}
+         n -> {["data: tick #{n}\n\n"], n + 1}
+       end,
+       fn _ -> :ok end
+     )
+
+   Response.stream(200, [{"content-type", "text/event-stream"}], stream)
+   ```
+
+   Streaming responses apply backpressure to the producer, run `Stream.resource`'s
+   cleanup function when the client disconnects mid-stream, work across cluster
+   nodes when bound to a cell via `route_key/2`, and are bounded by
+   `http: [stream_max_bytes:, stream_timeout_ms:, stream_idle_timeout_ms:]`.
+
 3. Write `atanor.json` at the project root. `module` is the module name with
    the `Elixir.` prefix. `bindings` lists everything the worker may use: here
    one cell namespace with its migrations. `routes` says which traffic it gets.
@@ -157,7 +181,7 @@ returns `{:error, {:not_granted, binding}}`.
 | Manifest | Use |
 | --- | --- |
 | `"secrets": ["API_TOKEN"]` | `Atanor.Env.secret(env, "API_TOKEN")`. The operator supplies the value with `secrets: %{"hello" => %{"API_TOKEN" => "..."}}` in `{Atanor, opts}`; it is never in the manifest. |
-| `"http": {"allow": ["api.example.com"]}` | `Atanor.Env.fetch(env, %Atanor.Request{...})`. Entries are `host`, `host:port`, `scheme://host[:port]` or `*.example.com` (subdomains only). Redirects are checked again, never go from https to http and do not carry `authorization`, `cookie` or `proxy-authorization` to another origin. The fetch ends after `calls: [fetch_timeout_ms:]` (30,000) and a body over `calls: [fetch_max_bytes:]` (8,000,000) is refused. Addresses that are private, loopback or link-local are refused unless the operator permits them (design section 4). |
+| `"http": {"allow": ["api.example.com"]}` | `Atanor.Env.fetch(env, %Atanor.Request{...})` for buffered responses, or `Atanor.Env.fetch_stream(env, %Atanor.Request{...})` / `Atanor.Env.fetch_stream(env, request, opts, fun)` for streaming responses. Entries are `host`, `host:port`, `scheme://host[:port]` or `*.example.com` (subdomains only). Redirects are checked again, never go from https to http and do not carry `authorization`, `cookie` or `proxy-authorization` to another origin. The fetch ends after `calls: [fetch_timeout_ms:]` (30,000) and a body over `calls: [fetch_max_bytes:]` (8,000,000) is refused (cumulatively for streaming fetches). Addresses that are private, loopback or link-local are refused unless the operator permits them (design section 4). The `%Atanor.Response{}` from `Env.fetch_stream/3` can be returned directly from `handle_request/2` to proxy an upstream stream. |
 | `"workers": ["auth"]` | `Atanor.Env.call(env, "auth", %Atanor.Request{...})`, at most 8 levels deep. The callee must agree: its manifest lists you in `"callable_by": ["hello"]` (a top-level key) or the operator sets `callers: %{"auth" => ["hello"]}`; otherwise the call returns `{:not_granted, {:worker, "auth"}}`. The callee's `auth:` rules do not apply, it gets no `x-atanor-claims`, and it does not get your WebSocket. |
 
 A namespace under `"cells"` also grants its change feed:

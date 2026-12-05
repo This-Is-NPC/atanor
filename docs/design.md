@@ -100,10 +100,13 @@ Bindings: `cells.<namespace>` (`query`, `execute`, `transaction`, `changes`,
 Denied forms are `{:cell, namespace}`, `{:secret, name}`, `{:http, host}`,
 `{:worker, name}`, `:alarms` and `:sockets`.
 
-- **Outbound HTTP.** `fetch(env, request)` through Req, default deny. `Atanor.Egress`
+- **Outbound HTTP.** `fetch(env, request)` and `fetch_stream(env, request, opts[, fun])` through Mint (`Atanor.Egress`), default deny. `Atanor.Egress`
   refuses a host that resolves to a private, loopback, link-local, multicast,
   unspecified, documentation or reserved address (`{:private_address, host, ip}`),
   unless `allow_private_hosts` permits it. The request connects to the checked address.
+  Streaming fetches enforce `calls.fetch_max_bytes` cumulatively across chunks and
+  `calls.fetch_timeout_ms` across name lookups, redirects and body reads, closing the
+  Mint connection on completion, halt, redirect or error.
 - `http.allow` entries: `host`, `host:port`, `scheme://host`, `scheme://host:port`,
   or `*.domain` (never the apex). Redirects: at most 5, each hop checked.
 - **Secrets.** `secret(env, name)` reads manifest names only, from the operator's `secrets:` option.
@@ -235,6 +238,7 @@ Routes match by host, then by longest path prefix over whole segments: the exact
 `hosts:` maps each worker to the host patterns it may claim (exact hosts, `*.domain`, or `*`); without it every host is allowed. A manifest route outside those patterns fails with `{:host_not_allowed, host, worker}`.
 Routing sees one canonical request (`Atanor.Route`): a lower-case host without the trailing dot, and unreserved percent-escapes decoded. More than `http.max_path_segments` (64) segments, a host over 253 bytes or with more than `http.max_host_labels` (16) labels, or a bad escape is 400 `bad_request`.
 *Admission* (`Atanor.Admission`) answers 503 `overloaded` with `Retry-After` when the disk gate (0.95 of the disk budget), the memory gate (0.85 of the cgroup limit) or the in-flight gate (`http.max_in_flight`, 1,024) refuses. Each admitted request has a `http.queue_wait_ms` (5,000) deadline. Limits: see [known-limitations.md](known-limitations.md).
+*Streaming responses.* A worker may return `Atanor.Response.stream/3` (`body: {:stream, source}`, where `source` is an `Enumerable` or an `Atanor.HTTP.Stream` handle). `Atanor.HTTP.Stream` writes chunks via `Plug.Conn.send_chunked/2` and `Plug.Conn.chunk/2`, enforcing `http.stream_max_bytes` (64 MiB), `http.stream_timeout_ms` (300,000) and `http.stream_idle_timeout_ms` (30,000). A mid-stream limit, producer failure, or peer crash aborts the transport without writing a terminating chunk so clients detect truncation, cancels the producer, and releases the request's `Atanor.Admission` slot.
 
 ### 7.2 Routing keys and dispatch
 
@@ -279,7 +283,7 @@ A plan hands each cell out once while the membership stays, skips `Atanor.HotCel
 
 ### 8.2 Running the call there
 
-The call goes through `:erpc` to `Dispatch.remote/9` with plain data only: instance, worker name, deployment id, socket pid, nested-call depth, cell, call and a reference. The remote node checks that it owns the cell (`Alambique.owner/2`), or answers `{:moved, node}` and runs nothing. It resolves the deployment by id (§8.3), or answers `{:rejected, reason}`. It sends the caller `{:atanor_started, ref}`, runs the callback as a local call and answers `{:executed, result}`.
+Non-HTTP calls go through `:erpc` to `Dispatch.remote/1` with plain data only: instance, worker name, deployment id, socket pid, nested-call depth, cell, call and a reference. Forwarded HTTP calls spawn a monitored process (`Dispatch.remote_http/1`) on the owner with the same payload and admission checks: the owner verifies ownership (`Alambique.owner/2`), resolves the deployment by id (§8.3), sends `{:atanor_started, ref}`, and runs the callback locally. Buffered responses, errors, moves and rejections return `{:atanor_http_reply, ref, outcome}` with the same retry and error semantics. Streaming responses send `{:atanor_http_stream, ref, status, headers, pid}` and switch into the `Atanor.HTTP.Stream` credit-based BEAM chunk relay: the ingress grants bounded chunk credits (`{:atanor_stream_demand, ref, n}`), both ends monitor each other via `Process.monitor/1`, and client disconnect, limit breach, or peer crash immediately cancels and cleans up the remote producer while releasing the ingress `Atanor.Admission` slot.
 The owner check and the start are not atomic. Alambique's fencing stops cell effects on a node without the lease, but effects outside the cell can still happen (§8.13).
 A request declared bounded (`route_key/2` returns `consistency: {:bounded, ms}`) runs on the receiving node and may only read.
 
