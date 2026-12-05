@@ -187,7 +187,7 @@ defmodule Atanor.WasmWit020Test do
       node =
         start(
           [{"wfeed", "feed_v2", feed: true, cells: %{"notes" => @notes}}],
-          alambique: [feed: [window_ms: 1, linger_ms: 0], skew_margin_ms: 0]
+          alambique: [feed: [window_ms: 1, linger_ms: 0]]
         )
 
       feed_op = fn op, extra, body ->
