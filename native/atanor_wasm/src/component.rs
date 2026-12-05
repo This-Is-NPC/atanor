@@ -19,7 +19,7 @@ use wasmtime_wasi_http::p2::bindings::ProxyPre;
 use crate::admission::Gate;
 use crate::engine;
 use crate::guest::State;
-use crate::handlers::{alarm, job, job_v2, local, route_key, socket};
+use crate::handlers::{alarm, job, job_v2, local, route_key, socket, tcp};
 use crate::host;
 use crate::host_v2;
 use crate::stats;
@@ -52,6 +52,7 @@ pub struct Prepared {
     pub local: Option<AssertUnwindSafe<local::LocalGuestPre<State>>>,
     pub job: Option<JobHandlerPre>,
     pub route_key: Option<AssertUnwindSafe<route_key::RouteKeyGuestPre<State>>>,
+    pub tcp: Option<AssertUnwindSafe<tcp::TcpGuestPre<State>>>,
     /// The busy calls of this component (`worker_calls`).
     pub calls: Arc<Gate>,
     /// Jobs of this component in the queue, bounded by `worker_queue`.
@@ -78,6 +79,7 @@ pub struct Grants {
     pub jobs: bool,
     pub feed: bool,
     pub route_key: bool,
+    pub tcp: bool,
 }
 
 const ALARM_HANDLER: &str = "atanor:worker/alarm-handler@0.1.0";
@@ -86,6 +88,7 @@ const SOCKET_LOCAL: &str = "atanor:worker/socket-local@0.1.0";
 const JOB_HANDLER: &str = "atanor:worker/job-handler@0.1.0";
 const JOB_HANDLER_V2: &str = "atanor:worker/job-handler@0.2.0";
 const ROUTE_KEY: &str = "atanor:worker/route-key@0.2.0";
+const TCP_HANDLER: &str = "atanor:worker/tcp-handler@0.2.0";
 
 #[derive(Debug, PartialEq)]
 pub enum Source {
@@ -281,6 +284,7 @@ struct ExportedHandlers {
     job_v1: bool,
     job_v2: bool,
     route_key: bool,
+    tcp: bool,
 }
 
 fn check_contract(
@@ -306,12 +310,14 @@ fn check_contract(
         job_v1: exports(JOB_HANDLER),
         job_v2: exports(JOB_HANDLER_V2),
         route_key: exports(ROUTE_KEY),
+        tcp: exports(TCP_HANDLER),
     };
     for (needed, present, name) in [
         (grants.alarms, handlers.alarm, ALARM_HANDLER),
         (grants.sockets, handlers.socket, SOCKET_HANDLER),
         (grants.jobs, handlers.job_v1 || handlers.job_v2, JOB_HANDLER),
         (grants.route_key, handlers.route_key, ROUTE_KEY),
+        (grants.tcp, handlers.tcp, TCP_HANDLER),
     ] {
         if needed && !present {
             return Err(PrepareError::MissingExport(name.to_string()));
@@ -409,6 +415,11 @@ pub fn prepare(compiled: &Compiled, grants: Grants) -> Result<Prepared, PrepareE
         .then(|| route_key::RouteKeyGuestPre::new(instance_pre.clone()).map(AssertUnwindSafe))
         .transpose()
         .map_err(other)?;
+    let tcp = handlers
+        .tcp
+        .then(|| tcp::TcpGuestPre::new(instance_pre.clone()).map(AssertUnwindSafe))
+        .transpose()
+        .map_err(other)?;
     let pre = ProxyPre::new(instance_pre).map_err(other)?;
     Ok(Prepared {
         pre: AssertUnwindSafe(pre),
@@ -417,6 +428,7 @@ pub fn prepare(compiled: &Compiled, grants: Grants) -> Result<Prepared, PrepareE
         local,
         job,
         route_key,
+        tcp,
         calls: runtime.worker_gate(),
         queued: AtomicUsize::new(0),
     })
@@ -587,6 +599,7 @@ mod tests {
             jobs: false,
             feed: false,
             route_key: false,
+            tcp: false,
         };
         vec![
             ("hello", none, true),
@@ -789,5 +802,21 @@ mod tests {
         )
         .unwrap();
         assert!(prepared.route_key.is_some());
+    }
+
+    #[test]
+    fn tcp_handler_020_enforces_export_grant() {
+        let sql = Grants {
+            sql: true,
+            ..Grants::default()
+        };
+        let (cell_v2, _) = compile(engine(), &fixture("cell_v2"), None).unwrap();
+        assert!(matches!(
+            prepare(&cell_v2, Grants { tcp: true, ..sql }),
+            Err(PrepareError::MissingExport(ref name)) if name == "atanor:worker/tcp-handler@0.2.0"
+        ));
+        let (tcp_v2, _) = compile(engine(), &fixture("tcp_v2"), None).unwrap();
+        let prepared = prepare(&tcp_v2, Grants { tcp: true, ..sql }).unwrap();
+        assert!(prepared.tcp.is_some());
     }
 }

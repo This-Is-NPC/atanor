@@ -156,6 +156,8 @@ defmodule Atanor.Daemon do
      "Whether WebSockets may negotiate permessage-deflate (`websocket: [compress:]`). Default false: a small compressed frame can inflate far past `max_frame_bytes`."},
     {"ATANOR_WEBSOCKET_ALLOWED_ORIGINS", :origins,
      "Comma-separated `Origin` values a WebSocket upgrade may carry (`websocket: [allowed_origins:]`); any other gets 403. Default: any."},
+    {"ATANOR_WASM_TCP", :boolean,
+     "Whether WASM workers may claim TCP listeners via `atanor:worker/tcp-handler@0.2.0` (`wasm: [tcp:]`). Default false."},
     {"ATANOR_ADMIN_HEADER_TIMEOUT_MS", :integer,
      "The same for the admin API (`admin: [header_timeout_ms:]`). Default 10000."},
     {"ATANOR_ADMIN_BODY_TIMEOUT_MS", :integer,
@@ -722,6 +724,7 @@ defmodule Atanor.Daemon do
       compress: v["ATANOR_WEBSOCKET_COMPRESS"],
       allowed_origins: v["ATANOR_WEBSOCKET_ALLOWED_ORIGINS"]
     )
+    |> put_group(:wasm, tcp: v["ATANOR_WASM_TCP"])
     |> put_group(:http,
       queue_wait_ms: v["ATANOR_HTTP_QUEUE_WAIT_MS"],
       max_connections: v["ATANOR_HTTP_MAX_CONNECTIONS"],

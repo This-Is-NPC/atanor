@@ -16,18 +16,30 @@ defmodule Atanor.TCP.Connection do
   def handle_connection(socket, %{instance: instance, listener: listener}) do
     case Registry.listener(instance, listener) do
       {:ok, deployment} ->
-        env = Env.new(instance, deployment)
-        state = %__MODULE__{env: env, listener: listener, started: System.monotonic_time()}
-        :telemetry.execute([:atanor, :tcp, :connect], %{count: 1}, meta(state))
-        {:ok, {_ip, _port} = peer} = ThousandIsland.Socket.peername(socket)
+        if deployment.manifest.kind == :wasm and not Registry.config(instance).wasm.tcp do
+          Logger.warning(
+            "atanor: listener #{listener} refused WASM TCP connection for #{deployment.manifest.name}: wasm.tcp is disabled"
+          )
 
-        case Dispatch.execute(env, nil, {:tcp_init, %{listener: listener, peer: peer}}) do
-          {:ok, {:ok, worker}} -> advance(socket, state, {:ok, {:continue, worker}})
-          other -> advance(socket, state, other)
+          {:close, nil}
+        else
+          start_connection(socket, instance, listener, deployment)
         end
 
       :error ->
         {:close, nil}
+    end
+  end
+
+  defp start_connection(socket, instance, listener, deployment) do
+    env = Env.new(instance, deployment)
+    state = %__MODULE__{env: env, listener: listener, started: System.monotonic_time()}
+    :telemetry.execute([:atanor, :tcp, :connect], %{count: 1}, meta(state))
+    {:ok, {_ip, _port} = peer} = ThousandIsland.Socket.peername(socket)
+
+    case Dispatch.execute(env, nil, {:tcp_init, %{listener: listener, peer: peer}}) do
+      {:ok, {:ok, worker}} -> advance(socket, state, {:ok, {:continue, worker}})
+      other -> advance(socket, state, other)
     end
   end
 
@@ -101,6 +113,14 @@ defmodule Atanor.TCP.Connection do
   end
 
   defp disconnect(%__MODULE__{} = state, reason) do
+    close_reason = state.closed || reason
+
+    _ =
+      if state.env.deployment.manifest.kind == :wasm and
+           match?({id, bin} when is_binary(id) and is_binary(bin), state.worker) do
+        Dispatch.execute(state.env, state.cell, {:tcp_close, state.worker, close_reason})
+      end
+
     measurements = %{
       duration: System.monotonic_time() - state.started,
       bytes_in: state.bytes_in,
@@ -110,7 +130,7 @@ defmodule Atanor.TCP.Connection do
     :telemetry.execute(
       [:atanor, :tcp, :disconnect],
       measurements,
-      Map.put(meta(state), :reason, state.closed || reason)
+      Map.put(meta(state), :reason, close_reason)
     )
   end
 

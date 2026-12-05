@@ -172,11 +172,11 @@ defmodule Atanor.TCPTest do
     assert {:ok, _} = Atanor.TCP.port(node.name, "smtp")
   end
 
-  test "WASM manifests cannot claim listeners yet" do
+  test "WASM manifests cannot claim listeners unless wasm.tcp is enabled" do
     node = start()
     manifest = Manifests.wasm("guest", "hello", routes: [{"127.0.0.1", "/guest"}], tcp: ["smtp"])
 
-    assert {:error, {:unsupported_for_wasm, :tcp}} =
+    assert {:error, :wasm_tcp_disabled} =
              Atanor.Dev.deploy(node.name, manifest, Path.expand("test/fixtures/wasm"))
 
     assert :error = Atanor.TCP.port(node.name, "smtp")

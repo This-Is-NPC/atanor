@@ -273,8 +273,31 @@ defmodule Atanor.Wasm.Host do
 
   defp wire_rows(%{columns: columns, rows: rows}), do: {columns, rows}
 
+  defp response({:ok, %{status: status, headers: headers, body: {:stream, source}}}) do
+    collect_stream_response(status, headers, source, Atanor.Wasm.settings().max_response_bytes)
+  end
+
   defp response({:ok, %{status: status, headers: headers, body: body}}), do: {:ok, {status, headers, body}}
   defp response(other), do: error(other)
+
+  defp collect_stream_response(status, headers, source, cap) do
+    result =
+      Enum.reduce_while(source, {:ok, [], 0}, fn chunk, {:ok, acc, bytes} ->
+        bin = IO.iodata_to_binary(chunk)
+        next = bytes + byte_size(bin)
+
+        if next > cap,
+          do: {:halt, {:error, :response_too_large}},
+          else: {:cont, {:ok, [bin | acc], next}}
+      end)
+
+    case result do
+      {:ok, chunks, _bytes} -> {:ok, {status, headers, chunks |> Enum.reverse() |> IO.iodata_to_binary()}}
+      {:error, reason} -> error({:error, reason})
+    end
+  rescue
+    e in Atanor.HTTP.StreamError -> error({:error, e.reason})
+  end
 
   @doc false
   # The guest's view of an error answer of a cell or worker function.

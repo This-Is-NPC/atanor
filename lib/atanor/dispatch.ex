@@ -11,11 +11,12 @@ defmodule Atanor.Dispatch do
   their own state.
 
   The callbacks are those of `Atanor.Worker`. They run according to the
-  deployment's kind. WASM workers have no TCP; their HTTP, WebSocket, alarm
-  and job calls run their exported handlers through `Atanor.Wasm`, each in a
-  fresh instance, and return what the native callbacks return (the WebSocket
-  state is the socket id). A WASM worker may configure `route_key` in its
-  manifest (either declarative extraction in Elixir or an opt-in pure
+  deployment's kind. WASM HTTP, WebSocket, alarm, job, and opt-in TCP
+  (`wasm: [tcp: true]`) calls run their exported handlers through
+  `Atanor.Wasm`, each in a fresh instance, and return what the native
+  callbacks return (the WebSocket state is the socket id; the TCP state is
+  `{connection_id, state_bytes}`). A WASM worker may configure `route_key` in
+  its manifest (either declarative extraction in Elixir or an opt-in pure
   `atanor:worker/route-key@0.2.0` export) so requests dispatch directly to the
   cell owner.
   """
@@ -42,6 +43,7 @@ defmodule Atanor.Dispatch do
           {:http, Request.t()}
           | {:tcp_init, map}
           | {:tcp_data, binary, term}
+          | {:tcp_close, term, term}
           | {:ws_init, Request.t()}
           | {:ws_in, term, term}
           | {:ws_local, term, term}
@@ -898,6 +900,7 @@ defmodule Atanor.Dispatch do
   defp native(env, {:http, request}), do: Workers.invoke(env, request)
   defp native(env, {:tcp_init, info}), do: callback(env, :tcp_init, [info, env], {:ok, nil})
   defp native(env, {:tcp_data, data, state}), do: callback(env, :handle_tcp, [data, state, env])
+  defp native(_env, {:tcp_close, _state, _reason}), do: {:ok, :ok}
   defp native(env, {:ws_init, request}), do: callback(env, :ws_init, [request, env], {:ok, nil})
   defp native(env, {:ws_in, message, state}), do: callback(env, :handle_ws, [message, state, env])
   defp native(env, {:ws_local, message, state}), do: callback(env, :handle_ws_local, [message, state, env])

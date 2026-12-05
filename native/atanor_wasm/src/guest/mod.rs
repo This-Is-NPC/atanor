@@ -5,6 +5,8 @@ mod http;
 mod limits;
 mod route_key;
 mod sockets;
+mod stream;
+mod tcp;
 
 use std::sync::atomic::AtomicU8;
 use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed};
@@ -22,7 +24,7 @@ use crate::admission::Slot;
 use crate::component::{JobHandlerPre, Prepared};
 use crate::engine::{self, Cpu, Runtime};
 use crate::handlers::job_v2::exports::atanor::worker::job_handler::JobError;
-use crate::host::{string, Link};
+use crate::host::{string, Link, TargetPid};
 use crate::stats;
 use crate::wire::Wire;
 
@@ -30,6 +32,8 @@ pub use http::ReqData;
 pub use limits::{CpuMeter, LimitHit, Limits};
 pub use route_key::RouteKeyRequest;
 pub use sockets::{Incoming, SocketRequest};
+pub use stream::StreamControl;
+pub use tcp::{TcpCloseReason, TcpConnectInfo};
 
 use http::Hooks;
 use limits::{
@@ -74,6 +78,17 @@ pub enum Call {
         frame: Incoming,
     },
     RouteKey(RouteKeyRequest),
+    TcpConnect(TcpConnectInfo),
+    TcpChunk {
+        connection_id: String,
+        data: Vec<u8>,
+        state: Vec<u8>,
+    },
+    TcpClose {
+        connection_id: String,
+        state: Vec<u8>,
+        reason: TcpCloseReason,
+    },
 }
 
 impl Call {
@@ -101,6 +116,9 @@ impl Call {
             "ws_local" => sockets::parse_ws_local(it),
             "ws_close" => sockets::parse_ws_close(it),
             "route_key" => route_key::parse_route_key(it),
+            "tcp_connect" => tcp::parse_tcp_connect(it),
+            "tcp_chunk" => tcp::parse_tcp_chunk(it),
+            "tcp_close" => tcp::parse_tcp_close(it),
             _ => None,
         }
     }
@@ -182,7 +200,7 @@ pub struct Job {
     pub pre: ResourceArc<Prepared>,
     pub call: Call,
     pub limits: Limits,
-    pub pid: LocalPid,
+    pub target: TargetPid,
     pub tag: u64,
     pub queued_at: Instant,
     pub ticket: ResourceArc<Ticket>,
@@ -228,7 +246,8 @@ pub async fn run(mut job: Job, meter: Arc<CpuMeter>) {
     }
     let Some(runtime) = engine::runtime() else {
         drop(job.slot.take());
-        report_panic(&job.pid, job.tag);
+        let pid = job.target.get();
+        report_panic(&pid, job.tag);
         return;
     };
     let started = tokio::time::Instant::now();
@@ -251,13 +270,8 @@ pub async fn run(mut job: Job, meter: Arc<CpuMeter>) {
 
     // Free the slot first: a caller that sees the result may call again at once.
     drop(job.slot.take());
-    report(
-        &job.pid,
-        job.tag,
-        result,
-        Wire::Bin(stderr),
-        timing.to_wire(),
-    );
+    let pid = job.target.get();
+    report(&pid, job.tag, result, Wire::Bin(stderr), timing.to_wire());
 }
 
 /// Sends the end of a call to the process that submitted it.
@@ -344,7 +358,7 @@ async fn execute(
     let deadline = started + Duration::from_millis(limits.timeout_ms);
     let wall_deadline = Instant::now() + Duration::from_millis(limits.timeout_ms);
     let link = Link {
-        pid: job.pid,
+        pid: job.target.clone(),
         tag: job.tag,
         deadline,
         empty_grants: matches!(job.call, Call::RouteKey(_)),
@@ -397,6 +411,9 @@ async fn handler(
             sockets::run_socket(job, &mut store, &job.call, cpu, timing).await
         }
         Call::RouteKey(req) => route_key::run_route_key(job, &mut store, req, cpu, timing).await,
+        Call::TcpConnect(_) | Call::TcpChunk { .. } | Call::TcpClose { .. } => {
+            tcp::run_tcp(job, &mut store, &job.call, cpu, timing).await
+        }
         Call::Http(_) => Err(error("guest", Wire::text("unexpected http call"))),
     };
 

@@ -111,6 +111,14 @@ defmodule Atanor.Manifest do
   def module_name?(value),
     do: is_binary(value) and byte_size(value) <= @max_module_bytes and Regex.match?(@module, value)
 
+  @doc "Whether `manifest` claims any TCP listener route."
+  @spec tcp_routes?(t) :: boolean
+  def tcp_routes?(%__MODULE__{routes: routes}), do: Enum.any?(routes, &match?({:tcp, _, _}, &1))
+
+  @doc "Whether `manifest` claims any Ranch TCP listener route."
+  @spec ranch_routes?(t) :: boolean
+  def ranch_routes?(%__MODULE__{routes: routes}), do: Enum.any?(routes, &match?({:tcp, _, :ranch}, &1))
+
   @doc "Parses and validates a manifest map."
   @spec parse(term) :: {:ok, t} | {:error, {:invalid_manifest, [String.t() | non_neg_integer], term}}
   def parse(map) when is_map(map) do

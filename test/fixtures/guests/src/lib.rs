@@ -38,12 +38,15 @@ world! {
     "job_v2" => ("wit-v2", "job-v2"),
     "feed_v2" => ("wit-v2", "feed-v2"),
     "routed_v2" => ("wit-v2", "routed-v2"),
+    "stream_http" => ("wit-v2", "stream-http"),
+    "tcp_v2" => ("wit-v2", "tcp-v2"),
 }
 
+#[cfg(not(feature = "stream_http"))]
 use bindings::exports::wasi::http::incoming_handler::Guest;
-use bindings::wasi::http::types::{
-    Fields, IncomingBody, IncomingRequest, Method, OutgoingBody, OutgoingResponse, ResponseOutparam,
-};
+#[cfg(not(feature = "stream_http"))]
+use bindings::wasi::http::types::{Fields, OutgoingBody, OutgoingResponse, ResponseOutparam};
+use bindings::wasi::http::types::{IncomingBody, IncomingRequest, Method};
 
 pub struct Request {
     pub method: String,
@@ -118,6 +121,10 @@ mod sneaky;
 mod socket;
 #[cfg(feature = "spin")]
 mod spin;
+#[cfg(feature = "stream_http")]
+mod stream_http;
+#[cfg(feature = "tcp_v2")]
+mod tcp_v2;
 
 #[cfg(feature = "alarm")]
 use alarm::handle;
@@ -159,11 +166,14 @@ use sneaky::handle;
 use socket::handle;
 #[cfg(feature = "spin")]
 use spin::handle;
+#[cfg(feature = "tcp_v2")]
+use tcp_v2::handle;
 
 pub struct Handler;
 
 bindings::export!(Handler with_types_in bindings);
 
+#[cfg(not(feature = "stream_http"))]
 impl Guest for Handler {
     fn handle(request: IncomingRequest, out: ResponseOutparam) {
         let response = handle(read(request));
@@ -182,7 +192,7 @@ impl Guest for Handler {
     }
 }
 
-fn read(request: IncomingRequest) -> Request {
+pub(crate) fn read(request: IncomingRequest) -> Request {
     let method = match request.method() {
         Method::Get => "GET".to_string(),
         Method::Post => "POST".to_string(),

@@ -1,0 +1,70 @@
+package atanor:worker@0.2.0;
+
+/// Opt-in stateless TCP handler exported by WASM workers that claim a
+/// ThousandIsland TCP listener route (`{"tcp": {"listener": "<name>"}}`).
+/// Requires node opt-in (`wasm: [tcp: true]` / `ATANOR_WASM_TCP=true`).
+///
+/// The host terminates the TCP socket (and optional TLS / STARTTLS) and invokes
+/// each callback in a fresh Wasmtime instance under the worker's limits. No
+/// Wasmtime store is kept alive while a socket is idle: per-connection state
+/// lives in the bounded opaque `state` bytes passed across calls and/or in
+/// cells keyed by `connection-id`.
+interface tcp-handler {
+  /// Metadata for a newly accepted TCP connection.
+  record connect-info {
+    /// Unique opaque connection identifier for the lifetime of the socket.
+    connection-id: string,
+    /// Name of the operator-configured listener that accepted the connection.
+    listener: string,
+    /// Remote peer IP address formatted as text (IPv4 or IPv6).
+    peer-ip: string,
+    /// Remote peer TCP port.
+    peer-port: u16,
+  }
+
+  /// Outcome returned by `on-connect` and `on-chunk`.
+  record action {
+    /// Bytes to write to the peer before applying `directive`. Empty sends nothing.
+    send: list<u8>,
+    /// Next step for the connection.
+    directive: directive,
+  }
+
+  /// Connection lifecycle directive after `action.send` is written.
+  variant directive {
+    /// Keep the connection open with the updated opaque state bytes.
+    keep-open(list<u8>),
+    /// Upgrade the connection to TLS (requires a `tls_mode: :starttls` listener)
+    /// and continue with the updated opaque state bytes.
+    starttls(list<u8>),
+    /// Close the connection after flushing `action.send`.
+    close,
+  }
+
+  /// Reason the TCP connection ended, passed to `on-close`.
+  enum close-reason {
+    /// The remote peer closed the connection.
+    peer,
+    /// The connection exceeded `tcp.idle_timeout_ms`.
+    timeout,
+    /// The listener or node is shutting down.
+    shutdown,
+    /// A transport, protocol, or worker error closed the connection.
+    error,
+    /// The worker itself returned `directive.close`.
+    worker,
+  }
+
+  /// A TCP connection was accepted on a claimed listener. Returning an error
+  /// closes the connection immediately.
+  on-connect: func(info: connect-info) -> result<action, string>;
+
+  /// A chunk of bytes (at most `tcp.max_chunk_bytes`) arrived on the socket.
+  /// `state` is the opaque byte buffer returned by the previous callback.
+  /// Returning an error closes the connection immediately.
+  on-chunk: func(connection-id: string, data: list<u8>, state: list<u8>) -> result<action, string>;
+
+  /// The connection closed. Best-effort cleanup callback; the socket is
+  /// already closing or closed.
+  on-close: func(connection-id: string, state: list<u8>, reason: close-reason);
+}

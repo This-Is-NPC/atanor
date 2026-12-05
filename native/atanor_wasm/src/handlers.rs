@@ -1,6 +1,6 @@
 //! The exports the host calls besides `wasi:http`: the alarm, socket, local
-//! socket, job (`@0.1.0` and `@0.2.0`) and route-key (`@0.2.0`) handlers. A
-//! component may export any subset of them.
+//! socket, job (`@0.1.0` and `@0.2.0`), route-key (`@0.2.0`), and TCP
+//! (`@0.2.0`) handlers. A component may export any subset of them.
 
 pub mod alarm {
     wasmtime::component::bindgen!({
@@ -46,6 +46,14 @@ pub mod route_key {
     wasmtime::component::bindgen!({
         path: ["../../wit/v0.2/cell", "../../wit/v0.2/worker", "wit-v2"],
         world: "atanor:host-v2/route-key-guest",
+        exports: { default: async },
+    });
+}
+
+pub mod tcp {
+    wasmtime::component::bindgen!({
+        path: ["../../wit/v0.2/cell", "../../wit/v0.2/worker", "wit-v2"],
+        world: "atanor:host-v2/tcp-guest",
         exports: { default: async },
     });
 }

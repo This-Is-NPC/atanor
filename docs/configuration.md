@@ -133,6 +133,7 @@ Rules:
 | `ATANOR_HTTP_STREAM_MAX_BYTES`, `ATANOR_HTTP_STREAM_TIMEOUT_MS`, `ATANOR_HTTP_STREAM_IDLE_TIMEOUT_MS` | `http_stream_max_bytes`, `http_stream_timeout_ms`, `http_stream_idle_timeout_ms` | 64 MiB, 300000, 30000 | `http: [stream_max_bytes:, stream_timeout_ms:, stream_idle_timeout_ms:]`: the total bytes, total duration, and inter-chunk idle wait that a streaming HTTP response may reach before the ingress aborts the stream and cancels its producer. `ATANOR_HTTP_STREAM_MAX_BYTES` accepts bytes or a number with `k`, `m` or `g`. |
 | `ATANOR_WEBSOCKET_COMPRESS` | `websocket_compress` | `false` | `websocket: [compress:]`: `true` lets a client negotiate `permessage-deflate`. Off by default, because a small compressed frame can inflate far past `max_frame_bytes` ([trade-off](how-to-use-websockets.md#origins-and-compression)). |
 | `ATANOR_WEBSOCKET_ALLOWED_ORIGINS` | `websocket_allowed_origins` | unset: any origin | `websocket: [allowed_origins:]`: origins separated by commas, for example `https://app.example.com,https://admin.example.com`. A WebSocket upgrade with any other `Origin` gets 403; one without `Origin` passes ([details](how-to-use-websockets.md#origins-and-compression)). |
+| `ATANOR_WASM_TCP` | `wasm_tcp` | `false` | `wasm: [tcp:]`: `true` lets WASM workers claim ThousandIsland TCP listeners via `atanor:worker/tcp-handler@0.2.0`. Off by default (`:wasm_tcp_disabled`) so untrusted WASM deployments cannot open raw TCP handlers unless opted in ([trade-offs](how-to-serve-tcp.md#serve-tcp-from-a-wasm-worker-opt-in)). |
 | `ATANOR_ADMIN_HEADER_TIMEOUT_MS`, `ATANOR_ADMIN_BODY_TIMEOUT_MS` | `admin_header_timeout_ms`, `admin_body_timeout_ms` | 10000, 120000 | The same for the admin API (`admin: [...]`); the body time allows a package upload. |
 | `ATANOR_GROUP` | `group` | none | The discovery group: a node dials only the nodes of its own group (`registry: [meta: %{"group" => ...}]`). A node that replaces another in a swap takes one, so that the two do not form a cluster ([how-to-replace-a-node.md](how-to-replace-a-node.md)). 1 to 64 letters, digits, `.`, `_` or `-`. |
 | `ATANOR_REGISTRY_TTL_MS` | `registry_ttl_ms` | 15000 | How long the node's entry under `<prefix>/nodes/` is live without a renewal (`alambique: [registry: [ttl_ms:]]`). A node that stopped without leaving is forgotten after it plus the skew margin (2 s). It must exceed twice the skew margin and `ATANOR_REGISTRY_RENEW_MS`. |
@@ -495,15 +496,18 @@ by default).
 
 ## WASM engine
 
-`wasm: [max_batch_bytes: ..., max_cell_message_bytes: ..., route_key_timeout_ms: ..., route_key_cpu_ms: ..., route_key_fuel: ...]`
-caps what a guest can make the node hold or spend during ingress routing:
+`wasm: [max_batch_bytes: ..., max_cell_message_bytes: ..., route_key_timeout_ms: ..., route_key_cpu_ms: ..., route_key_fuel: ..., tcp: ..., max_tcp_state_bytes: ...]`
+caps what a guest can make the node hold or spend during ingress routing and opt-in TCP handling:
 - `max_batch_bytes` (default 64 MiB): total size of the results of one `batch`.
 - `max_cell_message_bytes` (default 1 MiB): size of one `send-to-cell` message.
 - `route_key_timeout_ms` (default 100), `route_key_cpu_ms` (default 10), `route_key_fuel` (default 10,000,000): ceilings for opt-in pure WASM `route-key` (`atanor:worker/route-key@0.2.0`) calls executed on ingress before dispatch; a manifest's `route_key` limits may lower them further.
+- `tcp` (default `false`): opts the node into stateless WASM TCP listeners via `atanor:worker/tcp-handler@0.2.0` (`ATANOR_WASM_TCP=true`). When `false`, activating a WASM manifest with a TCP route fails with `{:error, :wasm_tcp_disabled}` and any incoming connection for such a deployment is closed. Keep it `false` unless you want WASM workers to process raw TCP chunks: each chunk runs a fresh Wasmtime instantiation (trading higher per-chunk CPU for strictly bounded `PoolingAllocationConfig` slots, since idle sockets hold no store) and exposes raw protocol framing to untrusted guests. Always pair `wasm: [tcp: true]` with explicit `listeners: [workers: [...]]` ceilings and `tcp: [idle_timeout_ms:, max_chunk_bytes:, max_connections:]`.
+- `max_tcp_state_bytes` (default 65,536): maximum size of the opaque `state` byte buffer a WASM TCP callback may return across chunks; a larger state closes the connection.
 
-All are positive integers; see
-[design §4.3](design.md#43-limits-on-cell-calls-and-their-errors) and
-[design §7.2](design.md#72-routing-keys-and-dispatch). Native workers are not limited by them.
+All numeric options are positive integers and `tcp` is a boolean; see
+[design §4.3](design.md#43-limits-on-cell-calls-and-their-errors),
+[design §7.2](design.md#72-routing-keys-and-dispatch), and
+[design §14.8](design.md#148-alarms-sockets-and-what-is-left-out). Native workers are not limited by them.
 
 The node settings of the WASM engine (threads, calls in flight, queue, CPU limit) are in the
 `:atanor, :wasm` application environment, documented in `Atanor.Wasm`. `threads` defaults to the
