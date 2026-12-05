@@ -48,7 +48,8 @@ defmodule Atanor.Config.Defaults do
     max_tombstones: 10_000,
     retention_ms: 604_800_000,
     dead_retention_ms: 2_592_000_000,
-    purge_limit: 100
+    purge_limit: 100,
+    time_zone_database: nil
   }
 
   @sweeps %{

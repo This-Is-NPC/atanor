@@ -67,6 +67,7 @@ defmodule Atanor.Jobs.Schema do
     kind TEXT NOT NULL,
     payload BLOB NOT NULL,
     expression TEXT NOT NULL,
+    timezone TEXT NOT NULL DEFAULT 'Etc/UTC',
     next_at_ms INTEGER NOT NULL,
     max_attempts INTEGER NOT NULL,
     unique_key TEXT,
@@ -76,6 +77,8 @@ defmodule Atanor.Jobs.Schema do
     last_job_id TEXT
   )
   """
+
+  @cron_add_timezone "ALTER TABLE #{@cron_table} ADD COLUMN timezone TEXT NOT NULL DEFAULT 'Etc/UTC'"
 
   @cron_indexes [
     "CREATE UNIQUE INDEX IF NOT EXISTS _atanor_cron_unique ON #{@cron_table}(worker, unique_key) WHERE unique_key IS NOT NULL AND enabled = 1",
@@ -126,6 +129,12 @@ defmodule Atanor.Jobs.Schema do
     exists?(tx, "table", @undo_table)
   end
 
+  @doc "Ensures columns added after the initial `_atanor_cron` layout exist."
+  @spec ensure_cron_columns!(Tx.t()) :: :ok
+  def ensure_cron_columns!(tx) do
+    if column?(tx, @cron_table, "timezone"), do: :ok, else: script!(tx, [@cron_add_timezone])
+  end
+
   @doc """
   Records the position before `operation_id`'s job `job_id`: the TXID of the
   state just before this transaction. The transaction must be isolated
@@ -168,12 +177,19 @@ defmodule Atanor.Jobs.Schema do
     for {table, sql} <- [{@alarms_table, @alarms}, {@jobs_table, @jobs}], table not in names, do: sql
   end
 
+  defp missing_feature(tx, :cron) do
+    cond do
+      not exists?(tx, "table", @cron_table) -> [@cron | @cron_indexes]
+      not column?(tx, @cron_table, "timezone") -> [@cron_add_timezone]
+      true -> []
+    end
+  end
+
   defp missing_feature(tx, feature) do
     if feature?(tx, feature), do: [], else: feature_statements(feature)
   end
 
   defp feature_statements(:indexes), do: @indexes
-  defp feature_statements(:cron), do: [@cron | @cron_indexes]
   defp feature_statements(:undo), do: [@undo]
 
   defp script!(tx, statements) do
@@ -186,6 +202,13 @@ defmodule Atanor.Jobs.Schema do
   defp exists?(tx, type, name) do
     case query(tx, "SELECT name FROM sqlite_master WHERE type = ? AND name = ?", [type, name]) do
       {:ok, %{rows: [[_]]}} -> true
+      _ -> false
+    end
+  end
+
+  defp column?(tx, table, name) do
+    case query(tx, "PRAGMA table_info(#{table})", []) do
+      {:ok, %{rows: rows}} -> Enum.any?(rows, fn [_, col | _] -> col == name end)
       _ -> false
     end
   end

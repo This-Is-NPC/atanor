@@ -195,8 +195,10 @@ defmodule Atanor.Jobs.Claim do
 
   defp due_crons(tx, config, now) do
     if Schema.feature?(tx, :cron) do
+      Schema.ensure_cron_columns!(tx)
+
       sql =
-        "SELECT id, worker, kind, payload, expression, next_at_ms, max_attempts, idempotency_key " <>
+        "SELECT id, worker, kind, payload, expression, timezone, next_at_ms, max_attempts, idempotency_key " <>
           "FROM _atanor_cron WHERE enabled = 1 AND next_at_ms <= ? ORDER BY next_at_ms LIMIT ?"
 
       {:ok, %{rows: rows}} = Tx.query(tx, sql, [now, config.jobs.batch_size])
@@ -206,8 +208,8 @@ defmodule Atanor.Jobs.Claim do
     end
   end
 
-  defp fire_cron!(tx, [id, worker, kind, payload, expression, next_at, max, key], config, now) do
-    case Cron.next_after(expression, now) do
+  defp fire_cron!(tx, [id, worker, kind, payload, expression, timezone, next_at, max, key], config, now) do
+    case Cron.next_after(expression, now, cron_opts(timezone, config.jobs)) do
       {:ok, following} ->
         # A fire into a full queue is skipped: the schedule moves on.
         next_id = maybe_insert_cron_job!(tx, config, {worker, kind, payload, max, "#{key}:#{next_at}"}, now)
@@ -225,6 +227,15 @@ defmodule Atanor.Jobs.Claim do
         Logger.warning("atanor: cron #{id} is invalid and is disabled: #{inspect(reason)}")
         {:ok, _} = Tx.execute(tx, "UPDATE _atanor_cron SET enabled = 0 WHERE id = ?", [id])
         :ok
+    end
+  end
+
+  defp cron_opts(timezone, jobs_config) do
+    tz = timezone || Cron.default_timezone()
+
+    case jobs_config.time_zone_database do
+      nil -> [timezone: tz]
+      db -> [timezone: tz, time_zone_database: db]
     end
   end
 

@@ -209,7 +209,9 @@ defmodule Atanor do
       (67 108 864, the payloads of those jobs), `:max_cron` (100 schedules
       in a cell), `:max_tombstones` (10 000 `:forever` unique jobs in a
       cell), `:retention_ms` (604 800 000), `:dead_retention_ms`
-      (2 592 000 000, or `:infinity`) and `:purge_limit` (100).
+      (2 592 000 000, or `:infinity`), `:purge_limit` (100) and
+      `:time_zone_database` (`nil`, defaulting to `Calendar.get_time_zone_database()`
+      for non-UTC cron schedules).
     * `:sweeps` - managed bulk operations (design §15.6): `:poll_ms` (5 000),
       `:lease_ttl_ms` (30 000), `:renew_ms` (10 000), `:cell_timeout_ms`
       (10 000), `:page_size` (100), `:rate_per_s` (50), `:concurrency` (8),

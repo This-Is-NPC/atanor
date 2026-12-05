@@ -53,9 +53,6 @@ The cost of one cell is in [cell-cost.md](cell-cost.md).
 - **WASM job errors all count as attempts.** **What happens.** A WASM job cannot tell Atanor which error it passes on.
   Every error of the guest counts as an attempt, including a cell call that failed for an infrastructure reason, until
   the host interface marks it. **Workaround.** None yet. **Evidence.** [how-to-use-jobs.md](how-to-use-jobs.md).
-- **Schedules are UTC only.** **What happens.** A cron expression runs at UTC times, and time zones are not supported.
-  **Workaround.** Convert the local time to UTC and write the expression in UTC. **Evidence.**
-  [how-to-use-jobs.md](how-to-use-jobs.md) and [design §15.4](design.md#154-execution-retries-cron-and-timeouts).
 - **Partitions cannot be resharded.** **What happens.** The number of partitions `n` is fixed for the life of the data.
   **Workaround.** Pick `n` for the growth you expect, a few times the number of nodes you will have. **Evidence.**
   [how-to-partition-a-cell.md](how-to-partition-a-cell.md).

@@ -11,12 +11,14 @@ defmodule Atanor.Config.Jobs do
 
   def jobs!(opts) do
     defaults = Defaults.jobs()
-    {dead, rest} = if Keyword.keyword?(opts), do: Keyword.pop(opts, :dead_retention_ms), else: {nil, opts}
+    {dead, rest} = pop_opt(opts, :dead_retention_ms)
+    {tzdb, rest} = pop_opt(rest, :time_zone_database)
     jobs = Validate.settings!(rest, defaults, :jobs)
     dead = dead_retention!(dead, defaults.dead_retention_ms)
+    tzdb = time_zone_database!(tzdb)
 
     check_jobs_constraints!(jobs)
-    Map.put(jobs, :dead_retention_ms, dead)
+    Map.merge(jobs, %{dead_retention_ms: dead, time_zone_database: tzdb})
   end
 
   @doc false
@@ -40,12 +42,31 @@ defmodule Atanor.Config.Jobs do
     feed
   end
 
+  defp pop_opt(opts, key) do
+    if Keyword.keyword?(opts), do: Keyword.pop(opts, key), else: {nil, opts}
+  end
+
   defp dead_retention!(nil, default), do: default
   defp dead_retention!(:infinity, _default), do: :infinity
   defp dead_retention!(value, _default) when is_integer(value) and value > 0, do: value
 
   defp dead_retention!(_, _),
     do: raise(ArgumentError, ":jobs :dead_retention_ms must be a positive integer or :infinity")
+
+  defp time_zone_database!(nil), do: nil
+
+  defp time_zone_database!(module) when is_atom(module) do
+    valid? =
+      Code.ensure_loaded?(module) and
+        function_exported?(module, :time_zone_period_from_utc_iso_days, 2) and
+        function_exported?(module, :time_zone_periods_from_wall_datetime, 2)
+
+    Validate.check!(valid?, ":jobs :time_zone_database must be a Calendar.TimeZoneDatabase module or nil")
+    module
+  end
+
+  defp time_zone_database!(_),
+    do: raise(ArgumentError, ":jobs :time_zone_database must be a Calendar.TimeZoneDatabase module or nil")
 
   defp check_jobs_constraints!(jobs) do
     Validate.check!(jobs.claim_ms > jobs.timeout_ms, ":jobs :claim_ms must be greater than :timeout_ms")
