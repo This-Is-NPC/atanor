@@ -1,11 +1,14 @@
 # How to follow changes in a cell
 
-**The question:** How does a native worker read the change feed of a granted
+**The question:** How does a worker read the change feed of a granted
 namespace, or subscribe to changes without waking the cells?
 
-This guide stands alone. It assumes a native worker with a cell namespace;
+This guide stands alone. The Elixir examples use a native worker;
 [how-to-write-a-native-worker.md](how-to-write-a-native-worker.md) creates one.
-A WASM worker cannot follow the feed ([known limitations](known-limitations.md)).
+WASM workers poll the feed via `atanor:cell/feed@0.2.0` (`changes` and
+`feed-position`) when `"feed": true` is granted in `bindings`; push
+subscriptions (`subscribe/3`) are native-only
+([known limitations](known-limitations.md)).
 
 ## Prerequisites
 
@@ -311,9 +314,10 @@ what late publication and clock skew allow.
   `{:unsupported_format, version}` a newer writer wrote it: upgrade this node.
 - **Read errors in the log** The tailer retries; watch
   `[:atanor, :feed, :error]` for `reason` and `retry_ms`. Subscribers stay.
-- **A WASM worker needs the feed.** It cannot follow the feed; see
-  [known limitations](known-limitations.md). Keep the subscription in a native
-  worker and call the WASM worker, or poll a cell.
+- **A WASM worker needs the feed.** Grant `"feed": true` under `bindings` along
+  with the cell namespace under `bindings.cells`, import `atanor:cell/feed@0.2.0`,
+  and poll `feed-position()` / `changes(namespace, position, limit)`. For push
+  subscriptions (`subscribe/3`), keep the subscriber in a native worker.
 
 ## Next steps
 

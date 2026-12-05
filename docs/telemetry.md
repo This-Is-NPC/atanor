@@ -233,7 +233,7 @@ the limit or more (design §4.3,
 | --- | --- | --- |
 | `[:atanor, :wasm, :load]` | `duration` (to get the compiled component), `bytes` (size of the component) | `hash` (package id), `source`: `:memory`, `:disk` (compiled code read from the disk cache), `:compiled`, or `:recompiled` (a cache file existed but was unusable) |
 | `[:atanor, :wasm, :prepare]` | `duration` (linking the granted imports) | `worker` |
-| `[:atanor, :wasm, :invoke]` | `duration` (whole call, including the queue), `instantiate`, `run` (guest time after instantiation), `cpu` (CPU time of the pool thread), `memory_bytes` (peak linear memory), `fuel_used` (fuel mode only). The last five are absent when the call never ran (`:overloaded`) | `instance`, `worker`, `deployment`, `call`: `:http`, `:alarm`, `:ws_open`, `:ws_message`, `:ws_local` or `:ws_close`, `result`: `:ok`, `{:limit, :timeout \| :memory \| :cpu}`, `:overloaded`, `:response_too_large`, `:trap` or `:guest` |
+| `[:atanor, :wasm, :invoke]` | `duration` (whole call, including the queue), `instantiate`, `run` (guest time after instantiation), `cpu` (CPU time of the pool thread), `memory_bytes` (peak linear memory), `fuel_used` (fuel mode only). The last five are absent when the call never ran (`:overloaded`) | `instance`, `worker`, `deployment`, `call`: `:http`, `:alarm`, `:job`, `:route_key`, `:ws_open`, `:ws_message`, `:ws_local` or `:ws_close`, `result`: `:ok`, `{:limit, :timeout \| :memory \| :cpu}`, `:overloaded`, `:response_too_large`, `:trap` or `:guest` |
 | `[:atanor, :wasm, :limit]` | `count` (1) | `worker`, `deployment`, `call` (as above), `limit`: `:timeout`, `:memory` or `:cpu` |
 
 `:invoke` is emitted by the process that ran the call: the request, the alarm

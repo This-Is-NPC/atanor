@@ -12,8 +12,8 @@ The cost of one cell is in [cell-cost.md](cell-cost.md).
 
 ## Limits of the design
 
-- **WASM workers cannot serve TCP yet, and cannot read the change feed**
-  ([design §14.8](design.md#148-alarms-sockets-and-what-is-left-out)).
+- **WASM workers cannot serve TCP yet, and push change-feed subscriptions (`subscribe/3`) are native-only**
+  ([design §14.8](design.md#148-alarms-sockets-and-what-is-left-out), [design §16](design.md#16-the-change-feed-for-workers)). WASM workers poll the change feed through `atanor:cell/feed@0.2.0` (`changes` and `feed-position`) with `bindings.feed: true`.
 - **Discovery trusts the bucket.** Whoever can write `<prefix>/nodes/` decides whom the nodes dial, so write access
   to the bucket must be as trusted as the cluster ([discovery](configuration.md#discovery)).
 - **The cluster lab runs on one machine.** The lab is three nodes and one SeaweedFS process in VMs on one host, with
@@ -50,9 +50,6 @@ The cost of one cell is in [cell-cost.md](cell-cost.md).
   was run. Other languages that produce `wasi:http` components (JavaScript with `jco`, Go with TinyGo, Python with
   `componentize-py`) should work, but were not run. **Workaround.** Build a small guest in your language and run it
   before you rely on it. **Evidence.** [how-to-write-a-wasm-worker.md](how-to-write-a-wasm-worker.md).
-- **WASM job errors all count as attempts.** **What happens.** A WASM job cannot tell Atanor which error it passes on.
-  Every error of the guest counts as an attempt, including a cell call that failed for an infrastructure reason, until
-  the host interface marks it. **Workaround.** None yet. **Evidence.** [how-to-use-jobs.md](how-to-use-jobs.md).
 - **Partitions cannot be resharded.** **What happens.** The number of partitions `n` is fixed for the life of the data.
   **Workaround.** Pick `n` for the growth you expect, a few times the number of nodes you will have. **Evidence.**
   [how-to-partition-a-cell.md](how-to-partition-a-cell.md).
@@ -66,7 +63,7 @@ The cost of one cell is in [cell-cost.md](cell-cost.md).
   acknowledged. The old owner learns at once if its node runs the cell, at its next lease renewal otherwise, and at
   the latest when its lease ends (`lease_ttl_ms` minus `skew_margin_ms`). **Workaround.** Pass `verify_lease: true`
   to a read that must see every acknowledged write. It costs one store `GET` per read, or per batch of reads that wait
-  behind a write, and it is off by default. A WASM guest has no such flag. **Evidence.**
+  behind a write, and it is off by default. A WASM guest uses `query-strong` in `atanor:cell/sql@0.2.0`. **Evidence.**
   [how-to-read-from-replicas.md](how-to-read-from-replicas.md#read-your-own-writes-after-a-change-of-owner),
   `test/cluster/takeover_test.exs`, and `verify_lease` in `lib/atanor/env.ex`.
 - **The replica switch counts only the reads that go through `Atanor.Cell`.** **What happens.** The switch turns on only
