@@ -15,7 +15,7 @@ defmodule Atanor.AwakeBudgetTest do
   @row String.duplicate("x", 1_000)
   # 150 KB of rows against a 64 KiB page cache: each awake cell fills its cache.
   @rows 150
-  @budget 2_000_000
+  @budget 1_200_000
   @evict [:alambique, :admission, :evict]
 
   defp start(awake) do
@@ -27,7 +27,7 @@ defmodule Atanor.AwakeBudgetTest do
   end
 
   # Wakes the cells of `range`; every call must answer. Returns the memory the cells use in the NIF's
-  # allocator: `system` without the memory of the stores and the VM that the cells' data also fills.
+  # allocators: `system` without the memory of the stores and the VM, plus Alambique's page arena.
   defp wake(env, range) do
     for n <- range do
       cell = {"notes", "c#{n}"}
@@ -36,7 +36,8 @@ defmodule Atanor.AwakeBudgetTest do
     end
 
     m = :erlang.memory()
-    m[:system] - m[:atom] - m[:binary] - m[:code] - m[:ets]
+    arena = Map.get(Alambique.NativeStats.read(), :page_arena_in_use_bytes, 0)
+    m[:system] - m[:atom] - m[:binary] - m[:code] - m[:ets] + arena
   end
 
   def forward(_event, %{bytes: bytes}, meta, pid), do: send(pid, {:evict, bytes, meta})
