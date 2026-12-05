@@ -10,8 +10,13 @@ admin API ([how-to-use-the-admin-api.md](how-to-use-the-admin-api.md)).
 
 A rehearsal restores copies of a sample of cells into a temporary directory,
 applies the package's migrations to the copies, and reports what happened. It
-does not wake, lease, migrate or write a live cell, and publishes nothing to
-the change feed. It is a check on a sample, not a proof for every cell.
+works the same whether the manifest declared inline SQL strings or external
+`{"file": "migrations/001.sql"}` references (packaged into `atanor.json` by
+`atanor deploy`), and enforces the same single-statement and
+no-transaction-control rules as a live cell wake. It does not wake, lease,
+migrate or write a live cell, writes no cell or clone objects to the store, and
+publishes nothing to the change feed. It is a check on a sample, not a proof for
+every cell.
 
 ## Prerequisites
 
@@ -143,11 +148,13 @@ cells created after the listing are missed.
 ## What the rehearsal does not touch
 
 The report is one object under `<prefix>/rehearsals/<id>` in the metadata
-store, so any node reads it. The cells are restored with Alambique's
-point-in-time restore at the latest state, into `dir/<id>/`, which is removed
+store, so any node reads it. The cells are restored read-only with Alambique's
+point-in-time restore at the latest state into `dir/<id>/`, which is removed
 when the task ends (a directory a killed node left behind is removed by the
-next rehearsal on that node once it is older than `stale_ms`). The live cells
-keep no lease from it, are not woken, and the change feed does not move.
+next rehearsal on that node once it is older than `stale_ms`). No cell
+snapshots, clone cells, schema-index entries or leases are written to the store,
+live cells are not woken, `rehearsal: [dir:]` keeps scratch files outside live
+`data_dir` when set, and the change feed does not move.
 
 ## Troubleshooting
 
