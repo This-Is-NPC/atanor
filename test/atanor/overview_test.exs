@@ -80,9 +80,22 @@ defmodule Atanor.OverviewTest do
     {:error, _} = Env.execute(env, {"notes", "b"}, "INSERT INTO notes (body) VALUES ('x')")
 
     Await.until(fn -> match?([%{state: "open"}], Map.values(Overview.health(node.name).store)) end)
-    assert [%{state: "open", failures: 1, since_ms: since}] = Map.values(Overview.runtime(node.name).store)
+    runtime = Overview.runtime(node.name)
+
+    assert [
+             %{
+               state: "open",
+               failures: 1,
+               since_ms: since,
+               first_failure: %{reason: "http_500", class: "http"},
+               opened_by: %{reason: "http_500", class: "http"}
+             }
+           ] = Map.values(runtime.store)
+
     assert is_integer(since)
-    assert %{status: "ok"} = Overview.health(node.name)
+    assert %{status: "ok"} = health = Overview.health(node.name)
+    assert is_binary(Jason.encode!(health))
+    assert is_binary(Jason.encode!(runtime))
     assert {200, %{status: "ready"}} = Overview.ready(node.name)
   end
 end

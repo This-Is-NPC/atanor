@@ -46,7 +46,30 @@ defmodule Atanor.Overview do
     end
   end
 
-  defp state_string(breaker), do: %{breaker | state: Atom.to_string(breaker.state)}
+  defp state_string(breaker) do
+    breaker
+    |> Map.put(:state, Atom.to_string(breaker.state))
+    |> format_failure_field(:first_failure)
+    |> format_failure_field(:opened_by)
+  end
+
+  defp format_failure_field(breaker, key) do
+    case Map.fetch(breaker, key) do
+      {:ok, %{reason: reason, class: class, operation: op}} ->
+        Map.put(breaker, key, %{
+          reason: format_failure_reason(reason),
+          class: Atom.to_string(class),
+          operation: op && Atom.to_string(op)
+        })
+
+      _ ->
+        breaker
+    end
+  end
+
+  defp format_failure_reason({:http, status}), do: "http_#{status}"
+  defp format_failure_reason(reason) when is_atom(reason), do: Atom.to_string(reason)
+  defp format_failure_reason(reason), do: inspect(reason)
 
   @doc "The state of this node's drain, as the admin API shows it (design §8.11)."
   def drain(name), do: name |> Atanor.drain_status() |> drain_body()
