@@ -19,7 +19,7 @@ The command comes with the release, so there is nothing to build. Pick one:
   [README](../README.md#install) lists, and no Erlang.
 
 Both run these commands: `login`, `logout`, `deploy`, `activate`, `rollback`, `status`, `versions`,
-`drain`, `alarms` and `token`. The published image pulls without a login. For your own build
+`drain`, `alarms`, `reshard` and `token`. The published image pulls without a login. For your own build
 ([README](../README.md#install)), use `atanor:local` in place of `ghcr.io/this-is-npc/atanor`.
 
 ```sh
@@ -204,6 +204,50 @@ and `set_alarm` rows, for example after restoring a copy of a live bucket (`POST
 $ atanor alarms reconcile
 reconciled alarms: 3 cells scanned, 2 alarms checked, 2 repaired, 0 jobs rearmed
 ```
+
+### atanor reshard start NAMESPACE
+
+Starts an online `n -> 2n` partition reshard for a partitioned namespace (`POST /partitions/<namespace>/reshard`).
+Needs `cluster:admin`. Fences writes on the current epoch, flushes source shards, clones each shard into two
+epoch-qualified target shards (`e<epoch>-p<index>.<key>`), prunes configured tables and re-keys alarms and jobs,
+then atomically flips the active partition epoch.
+
+| Option | Meaning |
+| --- | --- |
+| `--prune TABLE:COLUMN` | Prune rows in `TABLE` by hashing `COLUMN` into the new `2n` shards; repeatable. |
+| `--job-key MODE` | How jobs split across child shards: `payload` or `json:<field>` (default: primary child). |
+| `--alarm-key MODE` | How user alarms split across child shards: `payload` or `json:<field>` (default: primary child). |
+
+```text
+$ atanor reshard start events --prune log:pk --job-key payload --alarm-key payload
+rs-4a8c1e9f0123  events  2->4 (epoch 0->1)  running (prepare)
+```
+
+### atanor reshard status [RESHARD_ID]
+
+Shows one reshard record (`GET /reshards/<id>`), the active partition layout of a namespace (`--namespace`,
+`GET /partitions/<namespace>`), or recent reshards (`GET /reshards`). Needs `cluster:admin`.
+
+| Option | Meaning |
+| --- | --- |
+| `--namespace NAMESPACE` | Show the active partition layout, epoch, and fence state for this namespace. |
+| `--limit N` | Reshards to list when no id or namespace is given. |
+
+```text
+$ atanor reshard status rs-4a8c1e9f0123
+rs-4a8c1e9f0123  events  2->4 (epoch 0->1)  done (done)
+shards: 2/2 cloned (0 empty), jobs 4->4, alarms 2->2, conserved true
+```
+
+### atanor reshard resume RESHARD_ID
+
+Resumes a stalled or interrupted reshard (`POST /reshards/<id>/resume`), continuing idempotently from its
+last checkpoint. Needs `cluster:admin`.
+
+### atanor reshard cancel RESHARD_ID
+
+Aborts a reshard before its epoch flip and lifts the write fence (`POST /reshards/<id>/cancel`). Refused with
+409 `invalid_state` once the namespace has flipped to the new epoch. Needs `cluster:admin`.
 
 ### atanor token create NAME --scope SCOPE
 

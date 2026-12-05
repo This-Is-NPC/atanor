@@ -50,9 +50,6 @@ The cost of one cell is in [cell-cost.md](cell-cost.md).
   was run. Other languages that produce `wasi:http` components (JavaScript with `jco`, Go with TinyGo, Python with
   `componentize-py`) should work, but were not run. **Workaround.** Build a small guest in your language and run it
   before you rely on it. **Evidence.** [how-to-write-a-wasm-worker.md](how-to-write-a-wasm-worker.md).
-- **Partitions cannot be resharded.** **What happens.** The number of partitions `n` is fixed for the life of the data.
-  **Workaround.** Pick `n` for the growth you expect, a few times the number of nodes you will have. **Evidence.**
-  [how-to-partition-a-cell.md](how-to-partition-a-cell.md).
 - **Partitions do not always write faster.** **What happens.** Each partition replicates its own batches, so many small
   writers cost the store more than one writer that groups. Partitions can spread the writes and the CPU over the nodes,
   but they do not always write faster than one cell. **Workaround.** Measure with your store and your nodes before you

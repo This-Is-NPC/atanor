@@ -26,9 +26,9 @@ The limits stay what they are for a cell, per partition:
   partition key.
 - A query is within one partition. Reading across them is a scatter-gather
   or the change feed (step 5). A unique constraint holds inside a partition.
-- `n` is fixed for the life of the data. Pick `n` for the growth you expect, a
-  few times the number of nodes you will have. Changing it later is a
-  [known limitation](known-limitations.md).
+- Partition counts grow by online `n -> 2n` resharding up to 1024 partitions
+  (step 7). Pick an initial `n` that matches your expected node count, and
+  double it online when needed.
 
 A namespace without `partitions` has one cell for each key. You decide per namespace.
 
@@ -56,7 +56,8 @@ your cluster. Measure with your store and your nodes before you rely on them.
    ```
 
    The migrations apply to each of the six cells. A manifest that declares
-   another number, or none, for a namespace that already has partitions or
+   another number (different from both the initial count and the active
+   resharded count), or none, for a namespace that already has partitions or
    cells is refused when you activate it (see Troubleshooting).
 
 2. Get the cell of a partition key and use it like any cell. A native worker:
@@ -152,10 +153,57 @@ your cluster. Measure with your store and your nodes before you rely on them.
      read by.
 
 6. Check where the partitions are. The admin API (`GET /cells`) and the telemetry
-   events show physical cells (`events.0.stream` to `events.5.stream`); the
-   partitions of one logical cell are on the nodes Alambique chose for them. If
+   events show physical cells (`events.0.stream` to `events.5.stream` at epoch 0,
+   or `events.e1-p0.stream` to `events.e1-p11.stream` after resharding to epoch 1);
+   the partitions of one logical cell are on the nodes Alambique chose for them. If
    one partition is hot, [hot cell placement](how-to-place-hot-cells.md) moves
    that partition alone.
+
+7. Double the partition count online (`n -> 2n`, up to 1024) when a namespace
+   needs more writers. Online resharding runs a crash-safe, resumable three-phase
+   protocol built on `Alambique.clone/4`:
+
+   1. **Prepare & fence:** writes a conditional fence for the current epoch in
+      `meta/partitions/<namespace>`, broadcasts it to every cluster node (writes
+      to fenced shards receive retryable HTTP 503 `fenced`), and flushes every
+      source shard via `Alambique.hibernate/3`.
+   2. **Clone, prune & re-key:** clones each source shard `i` into fresh
+      epoch-qualified target shards `e<epoch+1>-p<i>` and `e<epoch+1>-p<i+n>`,
+      optionally prunes rows belonging to the sibling shard by partition-key
+      column, splits `_atanor_jobs`, `_atanor_cron`, and `_atanor_alarms`
+      deterministically across the two children, writes target `alarms/` index
+      entries, and verifies row, job, cron, and alarm conservation.
+   3. **Atomic flip & verify:** removes old source `alarms/` index entries,
+      atomically flips `meta/partitions/<namespace>` to epoch `e + 1` (`2n`
+      partitions, fence lifted) via CAS, and broadcasts the new epoch across the
+      cluster.
+
+   Start and monitor a reshard with the CLI or admin API (needs `cluster:admin`):
+
+   ```sh
+   atanor reshard start events --prune log:who --job-key payload --alarm-key payload
+   atanor reshard status --namespace events
+   ```
+
+   ```text
+   rs-4a8c1e9f0123  events  6->12 (epoch 0->1)  running (prepare)
+   events: epoch 1, 12 partitions (unfrozen)
+   ```
+
+   Or with `curl` against the admin API:
+
+   ```sh
+   curl -s -X POST -H "authorization: Bearer $ADMIN_TOKEN" -H "content-type: application/json" \
+     -d '{"prune":[{"table":"log","key_column":"who"}],"job_key":"payload","alarm_key":"payload"}' \
+     localhost:4001/partitions/events/reshard
+   curl -s -H "authorization: Bearer $ADMIN_TOKEN" localhost:4001/reshards/<id>
+   ```
+
+   If the coordinator node crashes or loses store connectivity mid-reshard, the
+   checkpoint in `reshards/<id>` stays intact and a surviving node resumes
+   automatically once the coordinator lease expires (or immediately via
+   `atanor reshard resume <id>`). Before the epoch flip commits,
+   `atanor reshard cancel <id>` aborts the reshard and lifts the fence.
 
 ## Naming and the hash
 
@@ -171,9 +219,15 @@ printf %s alice | sha256sum | cut -c1-16 | python3 -c 'print(int(input(), 16) % 
 5
 ```
 
-The physical key is `<index>.<key>` with the index in decimal and no leading
-zeros. The Alambique cell id is `<namespace>.<index>.<key>`, for example
-`events.5.stream`.
+Because `rem(hash, n) == i` implies `rem(hash, 2 * n) in {i, i + n}`, doubling
+`n -> 2n` always splits source shard `i` into target shards `i` and `i + n`.
+
+At epoch 0, the physical key is `<index>.<key>` (Alambique cell id
+`<namespace>.<index>.<key>`, for example `events.5.stream`). At epoch `e >= 1`,
+the physical key is `e<e>-p<index>.<key>` (for example `events.e1-p11.stream`),
+with decimal numbers and no leading zeros. `Atanor.Partition.split/1` parses
+both epoch-0 and epoch-qualified keys, and `Atanor.Partition.split_epoch/1`
+also returns the epoch.
 
 ## Troubleshooting
 
@@ -183,10 +237,10 @@ zeros. The Alambique cell id is `<namespace>.<index>.<key>`, for example
 - **`{:not_partitioned, "ns"}`** from `Env.partition/3`: the namespace has no
   `partitions` in the manifest.
 - **`{:partitions_changed, "events", 6, 12}`** (HTTP 409 `partitions_changed`
-  from the admin API; `atanor` prints the same in words): the namespace was
-  activated with 6 partitions and the package declares 12, or none. Changing it
-  would send every key to another cell. Keep `partitions: 6`, or use a new
-  namespace and copy the data through the change feed.
+  from the admin API; `atanor` prints the same in words): the namespace is
+  recorded with 6 partitions and the package declares 12, or none. To grow the
+  partition count, run `atanor reshard start events` (`n -> 2n`), then update
+  the manifest to match the active count if desired.
 - **`{:namespace_has_data, "events"}`** (409): the namespace already has cells
   and was not partitioned. Its existing cells have keys that are not physical
   keys, so they could not be reached. Use a new namespace.

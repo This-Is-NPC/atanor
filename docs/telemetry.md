@@ -24,7 +24,7 @@ the `cell` (`{namespace, key}`), so the dashboards of the three questions
 | Cells hibernated because the working set passed `memory: [hibernate_fraction:]` | `[:atanor, :memory, :pressure]` |
 | Ephemeral channels | `[:atanor, :channel, :publish]`, `[:atanor, :channel, :rejected]`, `[:atanor, :channel, :dropped]` |
 | TCP, TLS, WebSockets, alarms | `[:atanor, :tcp, ...]`, `[:atanor, :tls, ...]`, `[:atanor, :ws, ...]`, `[:atanor, :alarm, ...]` |
-| Jobs and bulk operations | `[:atanor, :job, ...]`, `[:atanor, :sweep, ...]` |
+| Jobs and bulk operations | `[:atanor, :job, ...]`, `[:atanor, :sweep, ...]`, `[:atanor, :reshard, :started \| :phase \| :shard \| :finished]` |
 | Change feed | `[:atanor, :feed, :read]`, `[:atanor, :feed, :rejected]`, `[:atanor, :feed, :error]`, `[:atanor, :feed, :subscriber, :dropped]` |
 | Admin control actions and the audit log | `[:atanor, :admin, :action]`, `[:atanor, :admin, :audit]` |
 | Native counters | `[:atanor, :wasm, :native, :stats]` |
