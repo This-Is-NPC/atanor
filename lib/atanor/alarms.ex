@@ -393,18 +393,34 @@ defmodule Atanor.Alarms do
     end
   end
 
-  defp claim(%{instance: instance, config: config, store: store, cell: cell, entry: entry}, attempt, fun) do
+  defp claim(%{instance: instance, config: config, store: store, cell: cell, entry: entry} = ctx, attempt, fun) do
     lease = now_ms(config) + config.alarms.timeout_ms + backoff(attempt, config)
     id = entry.id
 
-    with :ok <- put_index(store, config, lease, entry.worker, id, entry.nonce),
+    with :ok <- Cell.check_writable_partition(instance, cell),
+         :ok <- put_index(store, config, lease, entry.worker, id, entry.nonce),
          # Runs on the owner. A cell taken over before the old lease ended starts no handler yet
          # (design §8.13): the entry stays as it is and the next scan tries again.
-         {:ok, claimed} <-
-           Cell.transaction(instance, cell, &claim_tx(&1, instance, id, entry, lease, attempt)) do
+         {:ok, claimed} <- claim_transaction(ctx, lease, attempt) do
       finish_claim(claimed, %{config: config, store: store, entry: entry, lease: lease, attempt: attempt}, fun)
     else
       _ -> :skipped
+    end
+  end
+
+  defp claim_transaction(%{instance: instance, config: config, store: store, cell: cell, entry: entry}, lease, attempt) do
+    case Cell.transaction(instance, cell, &claim_tx(&1, instance, entry.id, entry, lease, attempt)) do
+      {:ok, _} = ok ->
+        ok
+
+      {:error, {:sync_failed, _}} = error ->
+        # Upload outcome is unknown: keep the speculative lease index entry so a later scan recovers.
+        error
+
+      {:error, _} = error ->
+        # The transaction did not commit (for example fenced or overloaded): drop the unused lease entry.
+        _ = delete_index(store, config, lease, entry.worker, entry.id, entry.nonce)
+        error
     end
   end
 
@@ -421,7 +437,8 @@ defmodule Atanor.Alarms do
     :skipped
   end
 
-  defp finish_claim(nil, %{store: store, entry: entry}, _fun) do
+  defp finish_claim(nil, %{config: config, store: store, entry: entry, lease: lease}, _fun) do
+    _ = delete_index(store, config, lease, entry.worker, entry.id, entry.nonce)
     _ = Store.delete(store, entry.key)
     :lost
   end
