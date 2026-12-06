@@ -13,7 +13,7 @@ defmodule Atanor.ReshardTest do
   @operator "reshard-operator-secret"
   @plain [[1, "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)"]]
 
-  defp start(partitions) do
+  defp start(partitions, opts \\ []) do
     manifest =
       Manifests.partitioned(
         "r",
@@ -24,11 +24,13 @@ defmodule Atanor.ReshardTest do
         alarms: true
       )
 
+    alarms = Keyword.get(opts, :alarms, tick_ms: 50, timeout_ms: 1_000, max_attempts: 3)
+
     node =
       Node.start(
         workers: [manifest],
         admin: [token: @operator, port: 0],
-        alarms: [tick_ms: 50, timeout_ms: 1_000, max_attempts: 3]
+        alarms: alarms
       )
 
     on_exit(fn -> Node.stop(node) end)
@@ -161,7 +163,7 @@ defmodule Atanor.ReshardTest do
 
     test "re-keys jobs, crons, user alarms, and supports prune_fun and json key extractors" do
       node = start(2)
-      due = System.os_time(:millisecond) + 600
+      due = System.os_time(:millisecond) + 1_500
 
       # Write one row and schedule a job (JSON payload with pk) and a user alarm (payload = pk).
       pk_a = Enum.find(1..50, &(Partition.index("k-#{&1}", 4) == 0)) |> then(&"k-#{&1}")
@@ -231,6 +233,70 @@ defmodule Atanor.ReshardTest do
       # Verify zero leftover epoch-0 alarm index entries in store.
       {:ok, keys, _} = Atanor.Store.list(node.name, "alarms/", nil, 1_000)
       refute Enum.any?(keys, &String.contains?(&1, "events.0.stream"))
+    end
+
+    test "Alarms.run skips write-fenced shards mid-reshard without leaking lease index keys" do
+      node = start(2, alarms: [tick_ms: 60_000, timeout_ms: 1_000, max_attempts: 3])
+      due = System.os_time(:millisecond) - 10
+
+      pk_a = Enum.find(1..50, &(Partition.index("k-#{&1}", 4) == 0)) |> then(&"k-#{&1}")
+      pk_b = Enum.find(1..50, &(Partition.index("k-#{&1}", 4) == 2)) |> then(&"k-#{&1}")
+
+      assert %{status: 200} =
+               Req.post!(node.url <> "/job/#{pk_a}",
+                 json: %{payload: Jason.encode!(%{"pk" => pk_a}), scheduled_at_ms: due},
+                 retry: false
+               )
+
+      assert %{status: 200} =
+               Req.post!(node.url <> "/alarm/#{pk_b}",
+                 json: %{payload: pk_b, at_ms: due},
+                 retry: false
+               )
+
+      handler_id = "reshard-alarm-fence-#{System.unique_integer([:positive])}"
+      :ok = ReshardWorker.attach_shard_gate(handler_id, self())
+      on_exit(fn -> :telemetry.detach(handler_id) end)
+
+      task =
+        Task.async(fn ->
+          Reshard.start(node.name, "events",
+            job_key: {:json, "pk"},
+            alarm_key: :payload,
+            sync: true
+          )
+        end)
+
+      assert_receive {:reshard_shard_gate, gate_pid, %{source: "events.0.stream"}}, 10_000
+
+      # Shard 0 is write-fenced while due alarms exist in alarms/: scanning must skip without writing lease keys.
+      {:ok, keys_before, _} = Atanor.Store.list(node.name, "alarms/", nil, 1_000)
+      assert Atanor.Alarms.run(node.name, fn _ -> true end) == 0
+      {:ok, keys_after, _} = Atanor.Store.list(node.name, "alarms/", nil, 1_000)
+
+      src_before = Enum.filter(keys_before, &String.contains?(&1, "events.0.stream"))
+      src_after = Enum.filter(keys_after, &String.contains?(&1, "events.0.stream"))
+      assert src_after == src_before
+
+      send(gate_pid, :proceed)
+      assert {:ok, %{"state" => "done"}} = Task.await(task, 15_000)
+
+      {:ok, keys_done, _} = Atanor.Store.list(node.name, "alarms/", nil, 1_000)
+      refute Enum.any?(keys_done, &String.contains?(&1, "events.0.stream"))
+
+      # Re-keyed epoch-1 alarms and jobs now fire cleanly on scan.
+      assert Atanor.Alarms.run(node.name, fn _ -> true end) >= 2
+
+      until(
+        fn ->
+          %{status: 200, body: %{"shards" => shards}} = Req.get!(node.url <> "/all", retry: false)
+          by_cell = Map.new(shards, &{&1["cell"], &1})
+
+          length(by_cell["e1-p0.stream"]["job_runs"]) == 1 and
+            by_cell["e1-p2.stream"]["alarm_runs"] == [pk_b]
+        end,
+        10_000
+      )
     end
 
     test "handles empty namespace, max_partitions_exceeded, validation errors, fencing, and cancel" do
