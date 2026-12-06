@@ -1,5 +1,43 @@
 # Changelog
 
+## [0.12.0](https://github.com/This-Is-NPC/atanor/compare/v0.11.0...v0.12.0) (2026-12-06)
+
+
+### Features
+
+* **config:** expose alambique v0.20 options ([b5d9913](https://github.com/This-Is-NPC/atanor/commit/b5d9913079fd46d850ccc0e48cb57b59c20b4988))
+* **dashboard:** add opt-in audited actions ([cd53008](https://github.com/This-Is-NPC/atanor/commit/cd53008cdc21f4b65e856e9a2255bd5fbea40d43))
+* **ecto:** add optional Atanor.Ecto bridge ([a9e6e63](https://github.com/This-Is-NPC/atanor/commit/a9e6e63cc070c415a3c45a9e705b8a10375374b4))
+* **egress:** add streaming outbound fetch ([f34f39c](https://github.com/This-Is-NPC/atanor/commit/f34f39c8ac60f59c0159135df2b5ba071807ea8d))
+* **http:** add streaming responses and relay ([b40479f](https://github.com/This-Is-NPC/atanor/commit/b40479f6f0da52e7675e9c1c56e06a16450902f7))
+* **jobs:** add IANA timezone support to cron ([225c5aa](https://github.com/This-Is-NPC/atanor/commit/225c5aa4ab77d47f114e0293a6950f6e44362751))
+* **migrations:** support external .sql files ([3fa3655](https://github.com/This-Is-NPC/atanor/commit/3fa36552d33a8048ebf6eccede63347f50777274))
+* **partition:** add epoch layouts and fencing ([ebc941f](https://github.com/This-Is-NPC/atanor/commit/ebc941fe135d4f3e0d8ba432b3e5c166dff957a3))
+* **reshard:** add online partition resharding ([a5ba36f](https://github.com/This-Is-NPC/atanor/commit/a5ba36fba9cd3428c1c3717a3f9a255b99a3fa39))
+* **sdk:** add Rust atanor-sdk for WIT 0.2.0 ([220f53a](https://github.com/This-Is-NPC/atanor/commit/220f53a024c7e9baf6cdf5847480721fec826851))
+* **wasm:** add HTTP streaming and opt-in TCP ([8bf33ff](https://github.com/This-Is-NPC/atanor/commit/8bf33ff678aeeb8d1573eb9d41f12acce12ce05a))
+* **wasm:** add WIT 0.2.0 interfaces and route_key ([c07feb5](https://github.com/This-Is-NPC/atanor/commit/c07feb57de3f07acf13cc3066648ab9101ef892e))
+
+
+### Bug Fixes
+
+* **alarms:** avoid leaking lease index on failed claim ([e5da351](https://github.com/This-Is-NPC/atanor/commit/e5da3514583e42e1ca0b5982bf2b9fcc35648138))
+* **alarms:** reconcile index on wake and restore ([d58ca74](https://github.com/This-Is-NPC/atanor/commit/d58ca741ea52f8b8945dbeb025240a4cbeae9dbb))
+* **bench:** size wasm queue for 32 bench clients ([72ab396](https://github.com/This-Is-NPC/atanor/commit/72ab3967f7b5b756d3c4e2f57f702ff7c420acc5))
+* **ci:** preserve llvm-cov target dir in coverage ([6ec7d55](https://github.com/This-Is-NPC/atanor/commit/6ec7d55bc0f7b34a68697780d4b9769c35ff9b14))
+* **cli:** sync alarms subcommand to release entrypoints ([b5cba05](https://github.com/This-Is-NPC/atanor/commit/b5cba0587f36e3d671a4689c2dcc0d5cabfcb5d3))
+* **dispatch:** serve awake reads on store outage ([0859761](https://github.com/This-Is-NPC/atanor/commit/0859761d491ddb2778e4f6fe99110d22a90a6663))
+* **store:** handle breaker metadata and overload ([9487006](https://github.com/This-Is-NPC/atanor/commit/9487006fefb01f47a1ac3f1058f8c10b1f68d95e))
+* **test:** avoid same-ms feed_position race ([c9fb5cc](https://github.com/This-Is-NPC/atanor/commit/c9fb5cc3f3ea8a31f5cb0b29d916ca89f6680f22))
+* **test:** bound feed settle window via op_timeout_ms ([3588c9c](https://github.com/This-Is-NPC/atanor/commit/3588c9ca48ce4a7290f68bbb7b68906544501b49))
+* **test:** match telemetry detach return in reshard worker ([eaf6d7a](https://github.com/This-Is-NPC/atanor/commit/eaf6d7a87d4561f097a6ade1daebf8516983cb59))
+* **wasm:** harden nif against panics and clippy ([c5c3e4a](https://github.com/This-Is-NPC/atanor/commit/c5c3e4a70ab9c7e472e04347fdc9c262a9e865bb))
+
+
+### Performance Improvements
+
+* **wasm:** use fixed worker thread pool ([900d21a](https://github.com/This-Is-NPC/atanor/commit/900d21a6c6df942a5881ac246c8921ef07b9870b))
+
 ## [0.11.0](https://github.com/This-Is-NPC/atanor/compare/v0.10.1...v0.11.0) (2026-11-26)
 
 
